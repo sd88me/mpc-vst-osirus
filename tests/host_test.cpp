@@ -5,7 +5,9 @@
 // before the boot, a bad chunk, and a 48 kHz host. Prints OK at the end, or the failed checks and exits 1.
 #include "mpc_vst2_abi.h"
 #include "params_gen.h"
+#include "MpcBounce.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -13,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <pthread.h>
+#include <sys/stat.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,6 +24,7 @@
 extern "C" AEffect* VSTPluginMain(audioMasterCallback);
 extern "C" void os_dbg_tick(AEffect*);
 extern "C" int os_dbg_ready(AEffect*);
+extern "C" void os_dbg_bounce_time(AEffect*, int64_t);
 extern "C" int os_dbg_engine(AEffect*, const char*, char*, int);
 extern "C" void os_dbg_engine_set(AEffect*, const char*, const char*);
 
@@ -27,14 +32,16 @@ static std::atomic<int> g_automate[kNumParams];
 static std::atomic<int> g_updateDisplay{0};
 static int g_fail = 0;
 
-static double g_bpm = 0, g_samples = 0;   // a fake transport: playing at g_bpm when > 0
+static double g_bpm = 0, g_samples = 0, g_rate = 44100;   // fake transport, playing when g_bpm > 0
+static VstIntPtr g_process_level = 2;     // realtime unless the host is rendering offline
 static VstTimeInfo g_ti;
 static VstIntPtr host(AEffect*, VstInt32 op, VstInt32 idx, VstIntPtr, void*, float)
 {
+    if (op == audioMasterGetCurrentProcessLevel) return g_process_level;
     if (op == audioMasterGetTime && g_bpm > 0)
     {
         g_ti = VstTimeInfo();
-        g_ti.sampleRate = 44100; g_ti.samplePos = g_samples; g_ti.tempo = g_bpm; g_ti.ppqPos = g_samples / 44100.0 * g_bpm / 60.0;
+        g_ti.sampleRate = g_rate; g_ti.samplePos = g_samples; g_ti.tempo = g_bpm; g_ti.ppqPos = g_samples / g_rate * g_bpm / 60.0;
         g_ti.flags = kVstTransportPlaying | kVstTempoValid | kVstPpqPosValid;
         return (VstIntPtr)&g_ti;
     }
@@ -58,11 +65,13 @@ static int engi(AEffect* e, const char* k) { return std::atoi(eng(e, k).c_str())
 static std::string disp(AEffect* e, int i) { char b[128] = {0}; e->dispatcher(e, effGetParamDisplay, i, 0, b, 0); return b; }
 
 static double g_rms;
-static void run(AEffect* e, int blocks, const std::vector<std::vector<uint8_t>>& midi = {}, int frames = 128)
+static void run(AEffect* e, int blocks, const std::vector<std::vector<uint8_t>>& midi = {}, int frames = 128,
+                bool paced = true, int* onset = nullptr, int midiOffset = 0)
 {
     std::vector<float> L((size_t)frames), R((size_t)frames);
     float* out[2] = {L.data(), R.data()};
     double acc = 0; long n = 0;
+    if (onset) *onset = -1;
     for (int b = 0; b < blocks; b++, g_samples += frames)
     {
         if (b == 0 && !midi.empty())
@@ -75,14 +84,19 @@ static void run(AEffect* e, int blocks, const std::vector<std::vector<uint8_t>>&
             {
                 std::memset(&ev[k], 0, sizeof ev[k]);
                 ev[k].type = kVstMidiType; ev[k].byteSize = sizeof(VstMidiEvent);
+                ev[k].deltaFrames = midiOffset;
                 for (size_t j = 0; j < 3 && j < midi[k].size(); j++) ev[k].midiData[j] = (char)midi[k][j];
                 evs->events[k] = reinterpret_cast<VstEvent*>(&ev[k]);
             }
             e->dispatcher(e, effProcessEvents, 0, 0, evs, 0);
         }
         e->processReplacing(e, nullptr, out, frames);
-        for (int i = 0; i < frames; i++) { acc += (double)L[i] * L[i] + (double)R[i] * R[i]; n += 2; }
-        std::this_thread::sleep_for(std::chrono::microseconds(2900 * frames / 128));
+        for (int i = 0; i < frames; i++) {
+            acc += (double)L[i] * L[i] + (double)R[i] * R[i]; n += 2;
+            if (onset && *onset == -1 && std::max(std::abs(L[i]), std::abs(R[i])) >= 33.f / 32768.f)
+                *onset = b * frames + i;
+        }
+        if (paced) std::this_thread::sleep_for(std::chrono::microseconds(2900 * frames / 128));
     }
     g_rms = n ? std::sqrt(acc / n) : 0;
 }
@@ -105,6 +119,21 @@ static bool waitReady(AEffect* e)
     return os_dbg_ready(e);
 }
 
+static void checkOfflineRender(AEffect* e, int rate, VstIntPtr level = 4)
+{
+    int before = -1, after = -1;
+    std::sscanf(eng(e, "engine_stats").c_str(), "DROPOUTS %d", &before);
+    g_process_level = level;
+    run(e, 400, {{0x90, 60, 100}}, 128, false);
+    const double rms = g_rms;
+    run(e, 80, {{0x80, 60, 0}}, 128, false);
+    g_process_level = 2;
+    std::sscanf(eng(e, "engine_stats").c_str(), "DROPOUTS %d", &after);
+    CHECK(rms > 1e-3 && before >= 0 && after == before,
+          "offline rendering at %d Hz with host level %ld is audible without underruns (rms %.4f, dropouts %d -> %d)",
+          rate, static_cast<long>(level), rms, before, after);
+}
+
 static int processEntries(const char* path)
 {
     DIR* dir = opendir(path);
@@ -116,10 +145,98 @@ static int processEntries(const char* path)
     return count;
 }
 
+static bool hasOpenFile(const char* path)
+{
+    struct stat wanted{};
+    if (stat(path, &wanted) != 0) return false;
+    DIR* dir = opendir("/proc/self/fd");
+    if (!dir) return false;
+    bool found = false;
+    while (const dirent* entry = readdir(dir)) {
+        struct stat fd{};
+        if (fstatat(dirfd(dir), entry->d_name, &fd, 0) == 0 &&
+            fd.st_dev == wanted.st_dev && fd.st_ino == wanted.st_ino) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
 static void closeEffect(AEffect* e)
 {
     e->dispatcher(e, effMainsChanged, 0, 0, nullptr, 0);
     e->dispatcher(e, effClose, 0, 0, nullptr, 0);
+}
+
+static void checkBounceTiming(int rate)
+{
+    AEffect* e = open("bounce timing", static_cast<float>(rate));
+    const bool ready = waitReady(e);
+    CHECK(ready, "bounce timing fixture ready at %d Hz", rate);
+    if (!ready) { closeEffect(e); return; }
+    os_dbg_engine_set(e, "init_patch", "1");
+    settle(e, 230);
+
+    constexpr int frames = 128;
+    const int blocksPerSecond = rate / frames;
+    int before = -1, after = -1;
+    std::sscanf(eng(e, "engine_stats").c_str(), "DROPOUTS %d", &before);
+    g_process_level = 0;
+    g_rate = rate;
+    int firstTake[3] = {};
+    for (int take = 0; take < 2; ++take) {
+        e->dispatcher(e, effStopProcess, 0, 0, nullptr, 0);
+        e->dispatcher(e, effSetBlockSize, 0, frames, nullptr, 0);
+        e->dispatcher(e, effStartProcess, 0, 0, nullptr, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        // Feed the accelerated preroll with no MIDI or valid transport.
+        int64_t now = 1000000000;
+        for (int i = 0; i < 32; ++i, now += 300000) {
+            os_dbg_bounce_time(e, now);
+            run(e, 1, {}, frames, false);
+        }
+        // The One G2 pauses after preroll and delivers the first note at tick 0.
+        now += 280000000;
+        os_dbg_bounce_time(e, now);
+        std::this_thread::sleep_for(std::chrono::milliseconds(280));
+        g_samples = 0;
+        g_bpm = 120;
+        const int offsets[] = {0, 31, 127};
+        int delays[3];
+        for (int i = 0; i < 3; ++i) {
+            int onset = -1;
+            run(e, 40, {{0x90, 48, 100}}, frames, false, &onset, offsets[i]);
+            delays[i] = onset - offsets[i];
+            run(e, blocksPerSecond, {{0x80, 48, 0}}, frames, false, nullptr, offsets[i]);
+        }
+        const auto bounds = std::minmax_element(std::begin(delays), std::end(delays));
+        CHECK(*bounds.first > 0 && *bounds.second - *bounds.first <= frames,
+              "bounce %d at %d Hz, tick-0 pause and onsets within one block (%d, %d, %d frames)",
+              take + 1, rate, delays[0], delays[1], delays[2]);
+        if (take == 0) std::copy(std::begin(delays), std::end(delays), firstTake);
+        else CHECK(std::abs(delays[0] - firstTake[0]) <= frames,
+                   "two automatic bounces have repeatable first-note timing at %d Hz", rate);
+        g_bpm = 0;
+        e->dispatcher(e, effStopProcess, 0, 0, nullptr, 0);
+    }
+
+    unsigned late = 1, dropped = 1;
+    CHECK(std::sscanf(eng(e, "offline_midi_stats").c_str(), "%u %u", &late, &dropped) == 2 &&
+          late == 0 && dropped == 0, "offline MIDI hits its DSP sample targets (%u late, %u dropped)", late, dropped);
+    std::sscanf(eng(e, "engine_stats").c_str(), "DROPOUTS %d", &after);
+    CHECK(before >= 0 && before == after, "automatic bounce adds no underruns at %d Hz (%d -> %d)", rate, before, after);
+    g_process_level = 2;
+    g_rate = 44100;
+    os_dbg_bounce_time(e, 0);
+    run(e, 20);
+    int liveOnset = -1;
+    run(e, 40, {{0x90, 48, 100}}, frames, true, &liveOnset);
+    run(e, 40, {{0x80, 48, 0}});
+    CHECK(liveOnset >= 0 && liveOnset < rate / 20, "live after bounce at %d Hz (%d frames)", rate, liveOnset);
+    CHECK(eng(e, "debug_info").find("reserve=512") != std::string::npos, "live releases still select the 512-frame reserve");
+    closeEffect(e);
 }
 
 static long long dspMappingBytes()
@@ -179,7 +296,7 @@ static void checkShutdown()
     run(keeper, 120, {{0x90, 64, 100}});
     CHECK(g_rms > 1e-3, "closing one instance preserves sound in the other (rms %.4f)", g_rms);
     if (log)
-        CHECK(processEntries("/proc/self/fd") == descriptors + 1, "diagnostic log remains open for the live instance");
+        CHECK(hasOpenFile(log), "diagnostic log remains open for the live instance");
 
     if (os_dbg_ready(keeper) && engi(keeper, "rom_count") > 1) {
         os_dbg_engine_set(keeper, "rom_index", engi(keeper, "rom_index") == 0 ? "1" : "0");
@@ -209,6 +326,31 @@ static std::string kbName(AEffect* e) { char b[64] = {}; os_dbg_kb_name(e, b, si
 
 int main(int argc, char** argv)
 {
+    // A live graph restart can have long callbacks with almost no idle gap.
+    // Two short catch-up blocks are also possible before pacing recovers.
+    MpcBounce live;
+    live.start();
+    CHECK(!live.observing(), "initial host start keeps ordinary playback");
+    live.stop();
+    live.start();
+    CHECK(!live.observing(), "a transport restart alone keeps ordinary playback");
+    live.stop();
+    live.setBlockSize();
+    live.start();
+    int64_t startNs = 1;
+    constexpr int64_t period = 2902494;
+    bool misclassified = false;
+    for (int i = 0; i < 16 && live.observing(); ++i) {
+        misclassified |= live.begin(startNs, period);
+        const bool catchUp = i == 2 || i == 3;
+        live.end(startNs + (catchUp ? 3000 : period - 5000));
+        startNs += catchUp ? 10000 : period;
+    }
+    CHECK(!misclassified && !live.observing(), "paced callback starts and two catch-up blocks leave the live path nonblocking");
+    checkBounceTiming(44100);
+    checkBounceTiming(48000);
+    if (argc > 1 && std::strcmp(argv[1], "--bounce-only") == 0)
+        return g_fail ? 1 : 0;
     checkShutdown();
     const char* legacyPath = argc > 1 ? argv[1] : "tests/data/legacy-0.2.11.chunk";
     const int BANK = idx("bank_index"), PRESET = idx("preset"), NEXT = idx("preset_next"), PNAME = idx("preset_name"), CUT = idx("cutoff"),
@@ -221,7 +363,7 @@ int main(int argc, char** argv)
     a->dispatcher(a, effGetEffectName, 0, 0, name, 0);
     CHECK(a->uniqueID == (VstInt32)0x4f737253, "uid OsrS (%08x)", (unsigned)a->uniqueID);
     CHECK(!std::strcmp(name, OSIRUS_EXPECT_NAME), "name \"%s\"", name);
-    CHECK(a->numParams == kNumParams && kNumParams == 350, "350 params: 0.2.11's 300 + bank pager + 2 patch tiles + RANDOM + the naming keyboard (%d)", a->numParams);
+    CHECK(a->numParams == kNumParams && kNumParams == 351, "351 parameters, with Arm Bounce appended at the end (%d)", a->numParams);
     CHECK(a->numPrograms == 64, "64 programs = the favourite slots (%d)", a->numPrograms);
     {
         int bad = 0, i = 0;
@@ -251,6 +393,23 @@ int main(int argc, char** argv)
     if (on <= 1e-3) std::printf("    (silent: %s; %s; %s)\n", eng(a, "loading_status").c_str(), eng(a, "engine_stats").c_str(), eng(a, "preset_name").c_str());
     CHECK(on > 1e-3, "note on is audible (rms %.4f)", on);
     CHECK(off < on, "note off decays (rms %.4f)", off);
+    checkOfflineRender(a, 44100);
+    a->setParameter(a, kArmBounce, 1.f);
+    a->dispatcher(a, effStopProcess, 0, 0, nullptr, 0);
+    a->dispatcher(a, effStartProcess, 0, 0, nullptr, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    checkOfflineRender(a, 44100, 0);
+    a->dispatcher(a, effStopProcess, 0, 0, nullptr, 0);
+    os_dbg_tick(a);
+    CHECK(a->getParameter(a, kArmBounce) == 0.f, "the completed MPC bounce disarms");
+    for (int take = 0; take < 2; ++take) {
+        a->dispatcher(a, effStopProcess, 0, 0, nullptr, 0);
+        a->dispatcher(a, effSetBlockSize, 0, 128, nullptr, 0);
+        a->dispatcher(a, effStartProcess, 0, 0, nullptr, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        checkOfflineRender(a, 44100, 0);
+    }
+    a->dispatcher(a, effStopProcess, 0, 0, nullptr, 0);
 
     std::printf("== initial patch without an embedded single\n");
     a->setParameter(a, CUT, norm(CUT, 51));
@@ -352,6 +511,15 @@ int main(int argc, char** argv)
     run(a, 400);
     CHECK(g_rms < 1e-3, "PANIC ends a held note (rms %.5f)", g_rms);
     CHECK(a->getParameter(a, PANIC) == 0.f, "PANIC dropped back to 0");
+
+    std::printf("== commands wake an idle UI worker\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const int previousPreset = engi(a, "preset");
+    a->setParameter(a, NEXT, 1.0f);
+    for (int i = 0; i < 40 && (engi(a, "preset") == previousPreset || a->getParameter(a, NEXT) > 0.f); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(engi(a, "preset") != previousPreset && a->getParameter(a, NEXT) == 0.f,
+          "NEXT applies and releases during idle without a forced worker tick");
 
     std::printf("== favourites (engine slots = programs) and the naming keyboard\n");
     {
@@ -493,6 +661,7 @@ int main(int argc, char** argv)
         run(h, 200, {{0x90, 64, 100}});
         CHECK(g_rms > 1e-3, "audible at 48 kHz (rms %.4f)", g_rms);
         run(h, 50, {{0x80, 64, 0}});
+        checkOfflineRender(h, 48000);
         h->dispatcher(h, effMainsChanged, 0, 0, nullptr, 0);
         h->dispatcher(h, effClose, 0, 0, nullptr, 0);
     }

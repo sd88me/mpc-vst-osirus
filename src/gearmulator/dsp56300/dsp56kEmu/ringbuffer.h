@@ -31,6 +31,7 @@ namespace dsp56k
 			return m_writeCount.load(std::memory_order_acquire) - read;
 		}
 		size_t remaining() const			{ return (C - size()); }
+		size_t readCount() const			{ return m_readCount.load(std::memory_order_acquire); }
 
 		void push_back( const T& _val )
 		{

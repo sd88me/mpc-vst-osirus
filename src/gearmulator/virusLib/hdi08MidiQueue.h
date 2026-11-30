@@ -36,9 +36,10 @@ namespace virusLib
 
 		void onAudioWritten();
 
-	private:
+		// Send immediately from the same DSP callback that runs onAudioWritten().
 		void sendMidiToDSP(uint8_t _a, uint8_t _b, uint8_t _c) const;
 
+	private:
 		Hdi08Queue& m_output;
 		dsp56k::Audio& m_esai;
 		bool m_useEsaiBasedTiming;

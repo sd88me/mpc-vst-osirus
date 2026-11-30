@@ -40,8 +40,9 @@ static double render_rms(const mpc_engine_t *e, void *i, double secs, double *pe
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) { fprintf(stderr, "usage: %s <data dir> [seconds]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: %s <data dir> [seconds] [--single-rom]\n", argv[0]); return 2; }
     const double secs = argc > 2 ? atof(argv[2]) : 1.5;
+    const bool singleRom = argc > 3 && strcmp(argv[3], "--single-rom") == 0;
     const mpc_engine_t *e = mpc_engine();
     CHECK(e != nullptr, "mpc_engine()");
     void *i = e->create(argv[1]);
@@ -55,14 +56,44 @@ int main(int argc, char **argv)
     CHECK(atoi(get(e, i, "bank_count").c_str()) >= 1, "bank_count %s", get(e, i, "bank_count").c_str());
     printf("preset %s \"%s\" bank \"%s\"\n", get(e, i, "preset").c_str(), get(e, i, "preset_name").c_str(), get(e, i, "bank_name").c_str());
 
+    // The output queue is full and the host has not called render yet.
+    const uint8_t expression[]{0xB0, 11, 127};
+    for (int event = 0; event < 8; ++event) e->midi(i, expression, sizeof expression);
+    e->set_param(i, "preset", "1");
+    CHECK(get(e, i, "state").find("\"single\":") != std::string::npos,
+          "MIDI burst and preset processed before audio starts");
+    const bool cutoffAlready20 = get(e, i, "cutoff") == "20";
+    e->set_param(i, "cutoff", cutoffAlready20 ? "21" : "20");
+    const std::string prefix = "\"single\":\"";
+    bool savedPausedEdit = false;
+    for (int attempt = 0; !savedPausedEdit && attempt < 40; ++attempt) {
+        const std::string state = get(e, i, "state");
+        const auto single = state.find(prefix);
+        constexpr size_t cutoffOffset = 40 * 2; // Page A cutoff byte in the hex-encoded single.
+        if (single != std::string::npos) {
+            const auto value = single + prefix.size() + cutoffOffset;
+            savedPausedEdit = state.size() >= value + 2 && state.compare(value, 2, cutoffAlready20 ? "15" : "14") == 0;
+        }
+        if (!savedPausedEdit) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(savedPausedEdit, "cutoff edit embedded in the saved patch while audio is paused");
+    e->set_param(i, "preset", "0");
+
     double pk = 0;
     render_rms(e, i, 0.5);                       // let the ring settle
+    const uint8_t unmatchedRelease[]{0x80, 60, 0};
+    e->midi(i, unmatchedRelease, 3);
+    render_rms(e, i, 0.05);
+    CHECK(get(e, i, "debug_info").find("reserve=768") != std::string::npos,
+          "an unmatched release preserves the startup reserve");
     uint8_t on[3] = {0x90, 60, 100}, off[3] = {0x80, 60, 0};
     e->midi(i, on, 3);
     double rms = render_rms(e, i, secs, &pk);
     CHECK(rms > 0.001, "note 60 -> rms %.4f peak %.3f", rms, pk);
     e->midi(i, off, 3);
     render_rms(e, i, 1.0);
+    CHECK(get(e, i, "debug_info").find("reserve=512") != std::string::npos,
+          "the first played key's release selects the playing reserve");
     printf("%s\n", get(e, i, "debug_info").c_str());
     printf("stats: %s\n", get(e, i, "engine_stats").c_str());
 
@@ -154,6 +185,12 @@ int main(int argc, char **argv)
     render_rms(e, i, 0.5);
     CHECK(get(e, i, "cutoff") == cut0 && get(e, i, "bank_index") == bank0 && get(e, i, "preset") == pre0, "state restored cutoff %s bank %s preset %s",
           get(e, i, "cutoff").c_str(), get(e, i, "bank_index").c_str(), get(e, i, "preset").c_str());
+
+    if (singleRom) {
+        e->destroy(i);
+        printf(fails ? "FAILED\n" : "PASSED (one ROM)\n");
+        return fails ? 1 : 0;
+    }
 
     // ROM switch: stepping the knob must not restart the emulator once per step (that crashed Ableton Live); the emulator
     // restarts once, after the value has stayed put for a moment

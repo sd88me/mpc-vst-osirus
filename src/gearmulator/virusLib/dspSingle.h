@@ -37,6 +37,7 @@ namespace virusLib
 
 		void startDSPThread(bool _createDebugger);
 		void stopDSPThread();
+		dsp56k::DSPThread* getDSPThread() const { return m_dspThread.get(); }
 
 		virtual void processAudio(const synthLib::TAudioInputs& _inputs, const synthLib::TAudioOutputs& _outputs, size_t _samples, uint32_t _latency);
 		virtual void processAudio(const synthLib::TAudioInputsInt& _inputs, const synthLib::TAudioOutputsInt& _outputs, size_t _samples, uint32_t _latency);

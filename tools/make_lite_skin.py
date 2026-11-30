@@ -203,14 +203,15 @@ def build(source, destination):
             if data["type"] == "Image" and data["name"] in ("bg", "kb panel"):
                 replace_backdrop(entry)
     for definition in definitions:
-        if not definition["key"].startswith("list_"):
+        if not (definition["key"].startswith(("list_", "menu ")) or definition["key"] == "favourite keyboard"):
             continue
         for entry in definition["value"]["componentsData"]:
             data = entry["componentData"]
-            if data["type"] == "Image" and data["name"] == "panel":
+            if data["type"] == "Image" and data["name"] in ("panel", "kb panel"):
                 replace_backdrop(entry)
             elif definition["key"].endswith("_captions") and data["type"] == "Label" and data["data"]["type"] == "Text":
                 replace_caption(entry)
+
     if not replaced:
         raise ValueError("No native Osirus backdrops found")
     definitions.extend({"key": key, "value": value} for key, value in new_definitions.items())

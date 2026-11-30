@@ -10,6 +10,8 @@
   including when the host locks future mappings. JIT metadata is allocated in 1024-address pages, the dispatch table
   reserves only the required address ranges, and the recycled block pool grows on demand.
   Audio queue cells keep two slots inline, with spill storage for wider frames. The MPC build defaults to 1024 frames per ring.
+  The ARM64 JIT folds the carry into the divisor for short `REP DIV` loops and rotates the bounded remainder for divisor magnitude `0x400`.
+  Linux can emit symbols for sampling generated code.
 - `dsp/virus_plugin.cpp`, `dsp/program_selection.*`: from https://github.com/charlesvestal/schwung-virus commit
   `26e1292a5a97314ed7660b493cee1b9782a5df1a` (GPL-3.0). Changes: the forked child process became an in-process emulator thread
   (state struct on the heap, per instance); active ROMs and user bank patches are shared across instances when the path

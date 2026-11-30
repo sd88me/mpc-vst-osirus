@@ -35,7 +35,8 @@ namespace dsp56k
 		m_audioOutputs.waitNotFull();
 		m_audioOutputs.emplace_back([&](auto& _queued) { _queued.store(_values); });
 
-		if (!m_terminated.load(std::memory_order_relaxed) && m_audioOutputs.size() >= (m_callbackSamples << 1))
+		if (!m_terminated.load(std::memory_order_relaxed) &&
+			(!m_callbackSamples || m_audioOutputs.size() >= (m_callbackSamples << 1)))
 			m_callback(this);
 	}
 }
