@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "romfile.h"
 
 #include "dsp56kEmu/dspthread.h"
@@ -26,14 +28,15 @@ namespace virusLib
 		dsp56k::HDI08& getHDI08() { return m_hdi08; }
 		dsp56k::Audio& getAudio() { return m_audio; }
 		dsp56k::EsxiClock& getEsxiClock() { return m_esxiClock; }
-		dsp56k::Peripherals56362& getPeriphX() { return m_periphX362; }
-		dsp56k::Peripherals56367& getPeriphY() { return m_periphY367; }
+		dsp56k::Peripherals56362& getPeriphX() { return *m_periphX362; }
+		dsp56k::Peripherals56367& getPeriphY() { return *m_periphY367; }
 		dsp56k::PeripheralsNop& getPeriphNop() { return m_periphNop; }
 		dsp56k::DSP& getDSP() const { return *m_dsp; }
 		dsp56k::Jit& getJIT() const { return *m_jit; }
 		dsp56k::Memory& getMemory() const {return *m_memory; }
 
 		void startDSPThread(bool _createDebugger);
+		void stopDSPThread();
 
 		virtual void processAudio(const synthLib::TAudioInputs& _inputs, const synthLib::TAudioOutputs& _outputs, size_t _samples, uint32_t _latency);
 		virtual void processAudio(const synthLib::TAudioInputsInt& _inputs, const synthLib::TAudioOutputsInt& _outputs, size_t _samples, uint32_t _latency);
@@ -41,7 +44,7 @@ namespace virusLib
 		void disableESSI1();
 		void drainESSI1();
 
-		std::thread boot(const ROMFile::BootRom& _bootRom, const std::vector<dsp56k::TWord>& _commandStream);
+		std::shared_ptr<const std::atomic<bool>> boot(const ROMFile::BootRom& _bootRom, const std::vector<dsp56k::TWord>& _commandStream);
 
 		template<typename T> static void ensureSize(std::vector<T>& _buf, size_t _size)
 		{
@@ -62,9 +65,9 @@ namespace virusLib
 		std::vector<uint8_t> m_buffer;
 
 		dsp56k::DefaultMemoryValidator m_memoryValidator;
-		dsp56k::Peripherals56367 m_periphY367;
-		dsp56k::Peripherals56362 m_periphX362;
-		dsp56k::Peripherals56303 m_periphX303;
+		std::unique_ptr<dsp56k::Peripherals56367> m_periphY367;
+		std::unique_ptr<dsp56k::Peripherals56362> m_periphX362;
+		std::unique_ptr<dsp56k::Peripherals56303> m_periphX303;
 		dsp56k::PeripheralsNop m_periphNop;
 
 		dsp56k::HDI08& m_hdi08;
@@ -76,8 +79,5 @@ namespace virusLib
 		dsp56k::Jit* m_jit = nullptr;
 
 		std::unique_ptr<dsp56k::DSPThread> m_dspThread;
-
-		std::vector<dsp56k::TWord> m_commandStream;
-		uint32_t m_commandStreamReadIndex = 0;
 	};
 }

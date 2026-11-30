@@ -8,6 +8,7 @@
 #include "dsp.h"
 #include "error.h"
 #include "omfloader.h"
+#include "utils.h"
 
 namespace dsp56k
 {
@@ -75,8 +76,9 @@ namespace dsp56k
 
 			if(!address)
 			{
-				m_buffer.resize(calcMemSize(_memSizeP, _memSizeXY, _brigedMemoryAddress), 0);
-				address = &m_buffer[0];
+				const auto wordCount = calcMemSize(_memSizeP, _memSizeXY, _brigedMemoryAddress);
+				m_buffer.resize(static_cast<size_t>(wordCount) + g_cacheLineSize / sizeof(TWord), 0);
+				address = alignedAddress(m_buffer.data());
 			}
 
 			// try to keep internal XY and P addresses as close together as possible
@@ -381,7 +383,7 @@ namespace dsp56k
 
 	void Memory::memTranslateAddress(EMemArea& _area, const TWord& _addr) const
 	{
-		if(m_mmuBuffer->isValid())
+		if(hasMmuSupport() || m_bridgedMemoryAddress == 0)
 			return;
 
 //		if(_addr >= m_bridgedMemoryAddress)

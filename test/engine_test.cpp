@@ -146,8 +146,10 @@ int main(int argc, char **argv)
     e->destroy(i);
     i = e->create(argv[1]);
     e->set_param(i, "state", st.c_str());      // while booting: replayed once the emulator is up
+    CHECK(get(e, i, "state") == st, "state is saved while waiting for boot");
     waited = 0;
     while (get(e, i, "is_loading") == "1" && waited < 600) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); waited++; }
+    CHECK(get(e, i, "state") == st, "state is saved after boot, before the first render");
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
     render_rms(e, i, 0.5);
     CHECK(get(e, i, "cutoff") == cut0 && get(e, i, "bank_index") == bank0 && get(e, i, "preset") == pre0, "state restored cutoff %s bank %s preset %s",

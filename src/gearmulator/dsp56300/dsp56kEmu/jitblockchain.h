@@ -32,15 +32,7 @@ namespace dsp56k
 
 		JitBlockRuntimeData* getBlock(const TWord _pc) const
 		{
-			if(_pc >= m_jitCache.size())
-				return nullptr;
-
-			return getBlockUnsafe(_pc);
-		}
-
-		JitBlockRuntimeData* getBlockUnsafe(const TWord _pc) const
-		{
-			return m_jitCache[_pc].block;
+			return m_jitCache.getBlock(_pc);
 		}
 
 		const auto& getFuncs() const
@@ -99,16 +91,12 @@ namespace dsp56k
 		bool isBeingGeneratedRecursive(const JitBlockRuntimeData* _block) const;
 		bool isBeingGenerated(const JitBlockRuntimeData* _block) const;
 
-		bool ensureCacheSize(size_t _address);
-		bool ensureFuncSize(size_t _address);
-		bool ensureSize(size_t _address);
-
-		void onFuncsResized() const;
+		void ensureFuncSize(size_t _address);
 
 		Jit& m_jit;
 		const JitDspMode m_mode;
 
-		std::vector<JitCacheEntry> m_jitCache;
+		JitCache m_jitCache;
 		std::vector<TJitFunc> m_jitFuncs;
 
 		std::map<TWord, JitBlockRuntimeData*> m_generatingBlocks;

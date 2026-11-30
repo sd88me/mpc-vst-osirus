@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <mutex>
 #include <atomic>
 
@@ -89,11 +90,8 @@ namespace dsp56k
 		{
 			const auto prev = m_count.fetch_add(static_cast<int>(_count), std::memory_order_release);
 
-	        if (prev < 0)
-	        {
-				for (uint32_t i = 0; i < _count; ++i)
-					m_sem.notify();
-	        }
+			if (prev < 0)
+				m_sem.notify(std::min(_count, static_cast<uint32_t>(-prev)));
 		}
 
 		void wait()

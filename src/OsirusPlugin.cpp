@@ -20,7 +20,7 @@
 // State: the engine's own "state" JSON is the truth; it travels as the MPC chunk's extra state, and nothing is written to the engine
 // while the MPC chunk restores parameter values. A project saved by the 1.x wrapper build stored only that JSON as its chunk: it is
 // still read (effSetChunk is wrapped below). The MPC hands the chunk over before the emulator has booted: the last state given is
-// kept and returned from a save until the engine is ready.
+// kept by the engine and returned from a save until it can be applied.
 
 #include "mpc_plugin.h"
 
@@ -175,6 +175,7 @@ public:
         step_ = sampleRate > 1000 ? (double)kEngineRate / sampleRate : 1.0;
         frac_ = 0;
         have_ = 0;
+        srcPos_ = srcLen_ = 0;
     }
 
     void reset() override
@@ -321,7 +322,7 @@ public:
     // ---- state ----------------------------------------------------------------------------------------------------------------
     void saveExtraState(std::vector<uint8_t>& out) override
     {
-        const std::string s = currentState();
+        const std::string s = engineState();
         out.assign(s.begin(), s.end());
     }
 
@@ -476,26 +477,10 @@ private:
         return inst_ && engineGet("state", buf.data(), kStateMax) ? std::string(buf.data()) : std::string();
     }
 
-    // What a save stores: the engine's state once it has booted; before that the state the project gave us (it would otherwise lose
-    // the edited sound, which the engine only reports once it is running).
-    std::string currentState()
-    {
-        {
-            std::lock_guard<std::mutex> g(stateMu_);
-            if (!pendingState_.empty())
-            {
-                if (!engineReady()) return pendingState_;
-                pendingState_.clear();
-            }
-        }
-        return engineState();
-    }
-
     void applyState(const std::string& s)
     {
         if (!inst_ || !isState(s)) return;
         engineSet("state", s.c_str());
-        if (!engineReady()) { std::lock_guard<std::mutex> g(stateMu_); pendingState_ = s; }
         resync_.store(true);
     }
 
@@ -536,7 +521,7 @@ private:
         while (!quit_.load())
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            tickOnce(false);
+            if (!quit_.load()) tickOnce(false);
         }
     }
 
@@ -713,8 +698,6 @@ private:
     std::atomic<float>* told_ = nullptr;       // the value the host was last told (or sent), per parameter
     std::vector<float> lastPos_;               // the host's last position, for settle()
     std::vector<uint32_t> textHash_;
-    std::mutex stateMu_;
-    std::string pendingState_;                 // a project's state given before the engine booted
     std::atomic<long long> ignoreProgUntil_{0};
     int lastProgram_ = 0;   // worker thread
     float romBcSeen_ = -1.0f;   // worker thread: the engine's rom_bc last read
@@ -735,8 +718,6 @@ private:
 // The same entry as MPC_PLUGIN_ENTRY, plus a wrapped effSetChunk: an "MPCP" chunk loads with engine writes held back (the engine
 // state in its extra part is the truth); a 1.x chunk (the engine's state JSON) goes to the engine as before.
 namespace {
-VstIntPtr (*g_origDispatcher)(AEffect*, VstInt32, VstInt32, VstIntPtr, void*, float) = nullptr;
-
 VstIntPtr osDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt)
 {
     if (opcode == effSetChunk && e->object && ptr && value > 0)
@@ -745,14 +726,14 @@ VstIntPtr osDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr va
         if (value >= 4 && std::memcmp(ptr, "MPCP", 4) == 0)
         {
             p->loading_.store(true);
-            const VstIntPtr r = g_origDispatcher(e, opcode, index, value, ptr, opt);
+            const VstIntPtr r = mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
             p->loading_.store(false);
             p->requestResync();
             return r;
         }
         return p->loadLegacy(static_cast<const char*>(ptr), (size_t)value) ? 1 : 0;
     }
-    return g_origDispatcher(e, opcode, index, value, ptr, opt);
+    return mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
 }
 } // namespace
 
@@ -772,7 +753,6 @@ extern "C" MPC_EXPORT AEffect* VSTPluginMain(audioMasterCallback host)
 {
     if (host != nullptr && host(nullptr, audioMasterVersion, 0, 0, nullptr, 0.0f) == 0) return nullptr;   // host is VST1 only
     AEffect* e = mpc::detail::createEffect(new OsirusPlugin(), host);
-    if (e && !g_origDispatcher) g_origDispatcher = e->dispatcher;
     if (e) e->dispatcher = osDispatcher;
     return e;
 }

@@ -114,6 +114,10 @@ def label(b, key, h=20, colour=None, just="horizontallyCentred verticallyCentred
 
 
 KNOB, KW, KH = 70, 96, 125    # the 0.2.11 knob block: the knob at (13, 0), the value label at (0, 89, 96, 30)
+KNOB_FRAMES = int(os.environ.get("OSIRUS_KNOB_FRAMES", "17"))
+if KNOB_FRAMES not in (17, 32):
+    raise ValueError("OSIRUS_KNOB_FRAMES must be 17 or 32")
+KNOB_FILMSTRIP = f"knob_galaxpel{KNOB}_{KNOB_FRAMES}.png"
 FOCUS = {"version": 1, "backgroundColour": "00000000", "outlineColour": hexc(ACCENT), "backgroundInset": 4.0, "outlineThickness": 2.0}
 FIELDS = set()                                         # (w, h) of every stepper name field (an invisible value slider over it)
 FIELD_KEY = {"bank_name": "bank_index", "preset_name": "preset"}
@@ -122,7 +126,7 @@ FIELD_KEY = {"bank_name": "bank_index", "preset_name": "preset"}
 def definitions():
     knob = component([
         entry("focus", "Focus", FOCUS, "7 -6 %d %d" % (KNOB + 12, KNOB + 12), visible="WhenFocussed"),
-        entry("knob", "Knob", {"version": 3, "knobType": "FilmStrip", "filmStrip": "knob_galaxpel70.png", "numFrames": KNOB_FRAMES,
+        entry("knob", "Knob", {"version": 3, "knobType": "FilmStrip", "filmStrip": KNOB_FILMSTRIP, "numFrames": KNOB_FRAMES,
                                "invert": False, "dragOrientation": "Vertical", "handleName": "Data"}, "13 0 %d %d" % (KNOB, KNOB)),
         entry("value", "Label", {"version": 1, "textStyle": text_style(22, hexc(DIM)), "type": "Value", "handleName": "Data"}, "0 89 96 30"),
     ], actions=[act("Mouse Down", "Q-Link"), act("Double Click", "Show Overlay", "knob overlay"), act("Enter Pressed", "Show Overlay", "knob overlay")])
@@ -164,18 +168,27 @@ def save(im, name):
     return name
 
 
-KNOB_FRAMES = 101
+def save_menu_image(im):
+    digest = hashlib.sha256(im.tobytes()).hexdigest()
+    name = f"list_{im.width}x{im.height}_{digest}.png"
+    if not os.path.exists(os.path.join(OUT, name)):
+        save(im, name)
+    return name
 
 
 def knob_strip():
-    """The Galaxpel knob film strip of 0.2.11 (vst/images/knob_galaxpel.png, 104 px frames), at 70 px."""
-    src = Image.open(os.path.join(VST_IMG, "knob_galaxpel.png")).convert("RGBA")
-    n = src.height // src.width
-    assert n == KNOB_FRAMES, n
-    out = Image.new("RGBA", (KNOB, KNOB * n), (0, 0, 0, 0))
-    for i in range(n):
-        out.paste(src.crop((0, i * src.width, src.width, (i + 1) * src.width)).resize((KNOB, KNOB), Image.LANCZOS), (0, i * KNOB))
-    save(out, "knob_galaxpel70.png")
+    """Sample the source strip evenly, keeping both ends of the rotation."""
+    with Image.open(os.path.join(VST_IMG, "knob_galaxpel.png")) as source:
+        src = source.convert("RGBA")
+    source_frames, remainder = divmod(src.height, src.width)
+    assert remainder == 0 and source_frames >= KNOB_FRAMES, src.size
+    out = Image.new("RGBA", (KNOB, KNOB * KNOB_FRAMES))
+    for i in range(KNOB_FRAMES):
+        source_frame = round(i * (source_frames - 1) / (KNOB_FRAMES - 1))
+        top = source_frame * src.width
+        frame = src.crop((0, top, src.width, top + src.width))
+        out.paste(frame.resize((KNOB, KNOB), Image.LANCZOS), (0, i * KNOB))
+    save(out, KNOB_FILMSTRIP)
 
 
 def pill_image(lit):
@@ -216,16 +229,12 @@ def arrow_image(w, h, direction, lit):
     return im
 
 
-def list_key(w, h, caption, lit, size=20):
-    """A pick-list option: a dark box, light print; the current choice = accent fill, dark print."""
+def list_key(w, h, lit):
     im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    d.rounded_rectangle((0, 0, w - 1, h - 1), 4, fill=ACCENT if lit else BOX, outline=ACCENT_HI if lit else BEZEL, width=1)
-    f = F(size)
-    while f.getlength(caption) > w - 10 and f.size > 12:
-        f = F(f.size - 1)
-    d.text((w // 2, h // 2 + 1), caption, font=f, fill=DARK_TEXT if lit else INK, anchor="mm")
-    return im
+    d.rounded_rectangle((0, 0, w - 1, h - 1), 4, fill=(38, 61, 105) if lit else BOX,
+                        outline=ACCENT_HI if lit else BEZEL, width=1)
+    return save_menu_image(im)
 
 
 CLEAR = "clear.png"
@@ -253,10 +262,11 @@ def button(kids, key, b, on, off, bid=1, n=1, name=None, ind=None):
 
 
 PICK_DEFS = {}
+PICK_CAPTIONS = {}
 
 
 def pick_panel(key, opts, cx, cy, ind=None):
-    """A drawn pick-list for the choice `key`: a panel with one radio Button per option (text baked in) and a close key, shown only while
+    """A drawn pick-list for the choice `key`: a panel with one radio Button and native text caption per option and a close key, shown only while
     ui_open == its popup index + 1. Shared per option list. Placed near its field, kept on the page; columns grow to fit the height."""
     n = POPUPS.index(key)
     hdr, gap = 44, 4
@@ -273,14 +283,25 @@ def pick_panel(key, opts, cx, cy, ind=None):
         d = ImageDraw.Draw(im)
         d.rounded_rectangle((0, 0, pw - 1, ph - 1), 8, fill=(34, 39, 51), outline=ACCENT, width=2)
         d.text((16, hdr // 2 + 1), "SELECT", font=F(26), fill=ACCENT, anchor="lm")
-        kids = [entry("panel", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": save(im, ck + "_bg.png")}, "0 0 %d %d" % (pw, ph))]
-        for i, o in enumerate(opts):
-            r, c = i % rows, i // rows                 # down the columns
-            on = save(list_key(cw, ch, o, True), "%s_%d_on.png" % (ck, i))
-            off = save(list_key(cw, ch, o, False), "%s_%d_off.png" % (ck, i))
-            kids.append(entry("opt %d" % i, "Button", {"version": 2, "onImage": on, "offImage": off, "buttonId": i, "numButtonsInGroup": len(opts),
-                                                        "handleName": "Data", "gestureBehaviour": GESTURE},
-                              "%d %d %d %d" % (8 + gap + c * (cw + gap), hdr + r * (ch + gap), cw, ch)))
+        kids = [entry("panel", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": save_menu_image(im)}, "0 0 %d %d" % (pw, ph))]
+        on, off = list_key(cw, ch, True), list_key(cw, ch, False)
+        captions = []
+        for i, caption in enumerate(opts):
+            r, c = i % rows, i // rows
+            x, y = 8 + gap + c * (cw + gap), hdr + r * (ch + gap)
+            kids.append(entry("opt %d" % i, "Button", {"version": 2, "onImage": on, "offImage": off, "buttonId": i,
+                                                        "numButtonsInGroup": len(opts), "handleName": "Data",
+                                                        "gestureBehaviour": GESTURE},
+                              "%d %d %d %d" % (x, y, cw, ch)))
+            size = 24
+            while size > 14 and F(int(size * TUI_PX * 1.25), TIT).getlength(caption) > cw - 10:
+                size -= 1
+            captions.append(entry("caption %d" % i, "Label", {"version": 1, "textStyle": text_style(size, hexc(INK)),
+                                                              "type": "Text", "handleName": "Invalid", "text": caption},
+                                  "%d %d %d %d" % (x + 5, y, cw - 10, ch)))
+        captions_key = ck + "_captions"
+        PICK_CAPTIONS[captions_key] = component(captions, ignore=True)
+        kids.append(entry("captions", captions_key, {"version": 1, "handleName": "Data"}, "0 0 %d %d" % (pw, ph)))
         xon = save(key_image(56, 34, "X", True), "x_on.png")
         xoff = save(key_image(56, 34, "X", False), "x_off.png")
         kids.append(entry("close", "Button", {"version": 2, "onImage": xon, "offImage": xoff, "buttonId": 0, "numButtonsInGroup": UI_STEPS,
@@ -619,22 +640,28 @@ def preview(pages, arts, defs, open_list=None, suffix="", keyboard=False, bc=Tru
             if cd["type"] == "Image":
                 im.alpha_composite(Image.open(os.path.join(OUT, cd["data"]["image"])).convert("RGBA"), (x, y))
             elif cd["type"] == "Knob" and cd["data"].get("knobType") == "FilmStrip":
-                st = Image.open(os.path.join(OUT, cd["data"]["filmStrip"]))
-                im.alpha_composite(st.crop((0, w * 60, w, w * 61)).convert("RGBA"), (x, y))
+                with Image.open(os.path.join(OUT, cd["data"]["filmStrip"])) as strip:
+                    frame = round(0.6 * (cd["data"]["numFrames"] - 1))
+                    top = strip.width * frame
+                    im.alpha_composite(strip.crop((0, top, strip.width, top + strip.width)).convert("RGBA"), (x, y))
             elif cd["type"] == "Label":
                 m = e["handle remapping"]["map"]
                 key = LOCK[int(m[0]["value"].split()[1])] if m else cur_key[0]
                 ts = cd["data"]["textStyle"]
                 cen = "horizontallyCentred" in ts["justification"]
                 col = tuple(int(ts["colour"][i:i + 2], 16) for i in (2, 4, 6))
-                f, s = F(int(ts["font"]["height"] * TUI_PX * 1.25), TIT), sample_text(key)
+                f = F(int(ts["font"]["height"] * TUI_PX * 1.25), TIT)
+                s = cd["data"]["text"] if cd["data"]["type"] == "Text" else sample_text(key)
                 if f.getlength(s) > w:                     # the MPC cuts a label at its bounds with an ellipsis
                     while s and f.getlength(s + "...") > w:
                         s = s[:-1]
                     s = s.rstrip() + "..."
                 d.text((x + w / 2 if cen else x + 2, y + h / 2), s, font=f, fill=col, anchor="mm" if cen else "lm")
             elif cd["type"] == "Button":
-                img = cd["data"]["onImage"] if cd["name"] in ("bank_slot_2 tile", "patch_slot_3 tile") else cd["data"]["offImage"]
+                selected = cd["name"] in ("bank_slot_2 tile", "patch_slot_3 tile")
+                if cd["name"].startswith("opt "):
+                    selected = PARAMS[cur_key[0]]["options"][cd["data"]["buttonId"]] == sample_text(cur_key[0])
+                img = cd["data"]["onImage" if selected else "offImage"]
                 if img != CLEAR:
                     im.alpha_composite(Image.open(os.path.join(OUT, img)).convert("RGBA"), (x, y))
             elif cd["type"] in defs:
@@ -671,6 +698,7 @@ def main():
     tabs = [p.tab(arts[p.name]) for p in pages]
     repl = [{"key": P(k), "value": PARAMS[k]["options"]} for k in POPUPS] + [{"key": P("rom_bc"), "value": PARAMS["rom_bc"]["options"]}]
     defs = definitions() + [{"key": k, "value": v[2]} for k, v in PICK_DEFS.items()]
+    defs += [{"key": k, "value": v} for k, v in PICK_CAPTIONS.items()]
     tui = {"pageData": {"version": 1, "componentDefinitions": {"version": 2, "importFiles": [], "localComponentDefinitions": defs},
                         "replacementStrings": repl, "info": {"version": 1, "type": "CompleteDescription"}, "tabs": tabs}}
     open(os.path.join(OUT, "TUI.json"), "w").write(dump(tui) + "\n")

@@ -70,9 +70,14 @@ cp -r release/osirus/. "$FOLDER/VST/osirus/"; cp LICENSE CREDITS.md "$FOLDER/"
 if [ "${1:-}" = beta ]; then
   [ -d "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" ] && roms_to "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" "$FOLDER/VST/osirus/roms"
 fi
-# the native skin from tools/make_tui.py (skins/); until it exists, the builder's generated default pages
-if [ -f tools/make_tui.py ]; then python3 tools/make_tui.py; fi
-if [ -d skins ]; then cp -r skins/. "$FOLDER/Plugin Skins/"
+# Generate the native skin and package the lighter Galaxpel variant.
+if [ -f tools/make_tui.py ]; then
+  skin_src="$(mktemp -d)"
+  trap 'rm -rf "$skin_src"' EXIT
+  python3 tools/make_custom.py --art-only
+  OSIRUS_SKIN_OUT="$skin_src" python3 tools/make_tui.py
+  python3 tools/make_lite_skin.py "$skin_src" "$FOLDER/Plugin Skins"
+elif [ -d skins ]; then cp -r skins/. "$FOLDER/Plugin Skins/"
 else
   [ -f build/sdk-native/params.json ] || { echo "run ./build-sdk.sh test once first (params.json for the default skin)" >&2; exit 1; }
   python3 "$SDK/tools/gen_ui.py" --params build/sdk-native/params.json --out "$FOLDER/Plugin Skins" >/dev/null

@@ -1,5 +1,9 @@
 # Osirus for MPC (Gen2)
 
+This fork of [sd88me/mpc-vst-osirus](https://github.com/sd88me/mpc-vst-osirus) reduces memory use in the DSP and skin and improves
+resource cleanup when an instance closes. The build instructions below apply to this fork. The Releases link in the Install section
+points to the original project's builds.
+
 An emulation of the Access Virus A, B and C synthesizers as a native VST2 instrument for **Akai MPC Gen2** standalone devices (MPC Live III
 and kin: aarch64, MPC OS 3.x), with a touchscreen skin and Q-Link control on every page. It runs the original Virus firmware on
 [gearmulator](https://github.com/dsp56300/gearmulator)'s DSP56300 emulator ("Osirus" is gearmulator's name for its Virus emulation).
@@ -124,6 +128,8 @@ tools/preview.sh X   # draw every skin page offline into vst/preview/X/
 ```
 1.x: `./build-sdk.sh` builds the plugin folder (`./build-sdk.sh test` runs the offline tests with your ROM), then `tools/package_catalog.sh` makes both
 release zips in `dist/` (no ROM, checked against the catalog rules). The 0.2.x build below is kept for reference.
+The MPC build uses 1024 frames per DSP audio ring. Run `OSIRUS_AUDIO_RING_FRAMES=4096 ./build-sdk.sh` to compare against the previous ring capacity.
+The native Galaxpel skin uses 17 images per knob animation. Run `OSIRUS_KNOB_FRAMES=32 ./build-sdk.sh` to compare with the denser animation.
 Building needs mpc-vst-plugins with the skin tool's `vy=` option (its main branch once PR #550 is merged). `test/engine_test.cpp` boots a ROM from
 `<dir>/roms/` and checks notes, presets, banks, tiles and saved state: `build/x86/osirus_engine_test <dir> [seconds]`.
 

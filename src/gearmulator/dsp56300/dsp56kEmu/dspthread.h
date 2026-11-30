@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <memory>
@@ -50,7 +51,7 @@ namespace dsp56k
 		std::mutex m_mutex;
 		std::unique_ptr<std::thread> m_thread;
 
-		bool m_runThread;
+		std::atomic<bool> m_runThread;
 
 		Callback m_callback;
 

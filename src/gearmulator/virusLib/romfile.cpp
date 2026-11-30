@@ -322,7 +322,7 @@ bool ROMFile::loadPresetFile(std::istream& _file, DeviceModel _model)
 	return true;
 }
 
-std::thread ROMFile::bootDSP(DspSingle& _dsp) const
+std::shared_ptr<const std::atomic<bool>> ROMFile::bootDSP(DspSingle& _dsp) const
 {
 	return _dsp.boot(m_bootRom, m_commandStream);
 }

@@ -34,6 +34,6 @@ static void eng_render(void *i, int16_t *out, int frames) { api->render_block(i,
 static const mpc_engine_t engine = { eng_create, eng_destroy, eng_midi, eng_set, eng_get, eng_render };
 
 extern "C" const mpc_engine_t *mpc_engine(void) {
-    if (!api) api = move_plugin_init_v2(nullptr);
-    return api ? &engine : nullptr;
+    static const auto* const initialized_api = (api = move_plugin_init_v2(nullptr));
+    return initialized_api ? &engine : nullptr;
 }

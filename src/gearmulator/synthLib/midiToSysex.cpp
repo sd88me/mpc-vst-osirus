@@ -1,6 +1,7 @@
 #include "midiToSysex.h"
 
 #include <cstdio>
+#include <memory>
 #include <cstring>	// memcmp
 
 #include "dsp56kBase/logging.h"
@@ -204,6 +205,63 @@ namespace synthLib
 		const auto isMidiFile = _data.size() >= 4 && memcmp(_data.data(), midiHeader, 4) == 0;
 		splitMultipleSysex(_messages, _data, isMidiFile);
 		return !_messages.empty();
+	}
+
+	bool MidiToSysex::visitSysexFile(const std::string& _filename, const size_t _prefixSize,
+		const std::function<bool(const SysexBuffer&)>& _visitor)
+	{
+		const std::unique_ptr<FILE, decltype(&fclose)> file(baseLib::filesystem::openFile(_filename, "rb"), fclose);
+		if(!file)
+			return false;
+
+		const bool midi = checkChunk(file.get(), "MThd");
+		if(fseek(file.get(), 0, SEEK_SET) != 0)
+			return false;
+
+		SysexBuffer prefix;
+		prefix.reserve(_prefixSize);
+		const auto append = [&](uint8_t _byte)
+		{
+			if(prefix.size() < _prefixSize)
+				prefix.push_back(_byte);
+		};
+
+		for(int byte; (byte = getc(file.get())) != EOF;)
+		{
+			if(byte != 0xf0)
+				continue;
+
+			if(midi)
+			{
+				fpos_t start;
+				if(fgetpos(file.get(), &start) != 0)
+					return false;
+				int numBytesRead;
+				const auto length = static_cast<uint32_t>(readVarLen(file.get(), &numBytesRead));
+				// Same fallback as splitMultipleSysex for dumps without a valid MIDI length.
+				if(length == 0 || (numBytesRead > 1 && length < 128))
+				{
+					if(fsetpos(file.get(), &start) != 0)
+						return false;
+				}
+			}
+
+			prefix.clear();
+			append(0xf0);
+			while((byte = getc(file.get())) != EOF)
+			{
+				if(midi ? byte > 0xf0 : byte == 0xf7)
+				{
+					append(0xf7);
+					if(!_visitor(prefix))
+						return true;
+					break;
+				}
+				append(static_cast<uint8_t>(byte));
+			}
+		}
+
+		return !ferror(file.get());
 	}
 
 	bool MidiToSysex::checkChunk(FILE* hFile, const char* _pCompareChunk)

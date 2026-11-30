@@ -116,7 +116,13 @@ private:
 	TPreset m_multiEditBuffer;
 
 	std::array<uint32_t, 256> m_globalSettings;
-	std::vector<std::vector<TPreset>> m_singles;
+	struct SingleBank
+	{
+		uint32_t romIndex;
+		uint32_t presetCount = 0;
+		std::vector<TPreset> writablePresets;
+	};
+	std::vector<SingleBank> m_singleBanks;
 
 	// Multi mode
 	std::array<TPreset,16> m_singleEditBuffers{};

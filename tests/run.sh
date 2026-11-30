@@ -24,7 +24,8 @@ pf="$(mktemp -d)"; trap 'rm -rf "$pf"' EXIT
 mkdir -p "$pf/VST/osirus"; mkdir -p "$pf/VST/osirus/roms"; for f in "$ROMS"/*; do case "$f" in *Zone.Identifier) ;; *) cp "$f" "$pf/VST/osirus/roms/";; esac; done; cp plugin.json "$pf/"
 [ -n "${OSIRUS_FAVS:-}" ] && cp "$OSIRUS_FAVS" "$pf/VST/osirus/favourites.dat"   # a favourites file (the insert check needs some stored)
 set +e
-MPC_PLUGIN_FOLDER="$pf" ASAN_OPTIONS=detect_leaks=1 "$T/ostest" tests/data/legacy-0.2.11.chunk > "$T/log.txt" 2>&1
+MPC_PLUGIN_FOLDER="$pf" OSIRUS_TEST_LOG="$pf/lifecycle.log" ASAN_OPTIONS=detect_leaks=1 \
+  timeout 10m "$T/ostest" tests/data/legacy-0.2.11.chunk > "$T/log.txt" 2>&1
 st=$?
-grep -E '^(== |  ok   |  FAIL |OK$|FAILED|[A-DUW]: opened|    \(|    [A-Za-z0-9_]+ host )|ERROR: |runtime error' "$T/log.txt" | tail -${TAIL:-120}
+grep -E '^(== |  ok   |  FAIL |  SKIP |OK$|FAILED|[A-DUW]: opened|    \(|    [A-Za-z0-9_]+ host )|ERROR: |runtime error' "$T/log.txt" | tail -${TAIL:-120}
 exit $st

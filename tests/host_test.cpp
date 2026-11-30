@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,6 +21,7 @@ extern "C" AEffect* VSTPluginMain(audioMasterCallback);
 extern "C" void os_dbg_tick(AEffect*);
 extern "C" int os_dbg_ready(AEffect*);
 extern "C" int os_dbg_engine(AEffect*, const char*, char*, int);
+extern "C" void os_dbg_engine_set(AEffect*, const char*, const char*);
 
 static std::atomic<int> g_automate[kNumParams];
 static std::atomic<int> g_updateDisplay{0};
@@ -102,6 +104,95 @@ static bool waitReady(AEffect* e)
     os_dbg_tick(e);
     return os_dbg_ready(e);
 }
+
+static int processEntries(const char* path)
+{
+    DIR* dir = opendir(path);
+    if (!dir) return -1;
+    int count = 0;
+    while (const dirent* entry = readdir(dir))
+        if (entry->d_name[0] != '.') ++count;
+    closedir(dir);
+    return count;
+}
+
+static void closeEffect(AEffect* e)
+{
+    e->dispatcher(e, effMainsChanged, 0, 0, nullptr, 0);
+    e->dispatcher(e, effClose, 0, 0, nullptr, 0);
+}
+
+static long long dspMappingBytes()
+{
+    FILE* maps = std::fopen("/proc/self/maps", "r");
+    if (!maps) return -1;
+    long long total = 0;
+    char line[512];
+    while (std::fgets(line, sizeof line, maps)) {
+        unsigned long long start, end;
+        if ((std::strstr(line, "/dev/zero") || std::strstr(line, "/dev/shm/dsp56300_")) &&
+            std::sscanf(line, "%llx-%llx", &start, &end) == 2)
+            total += static_cast<long long>(end - start);
+    }
+    std::fclose(maps);
+    return total;
+}
+
+static void checkClosedResources(int threads, int descriptors, long long mapping_bytes)
+{
+    int now = processEntries("/proc/self/task");
+    for (int i = 0; i < 50 && now != threads; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        now = processEntries("/proc/self/task");
+    }
+    CHECK(threads > 0 && now == threads, "thread count returns to baseline (%d -> %d)", threads, now);
+    now = processEntries("/proc/self/fd");
+    CHECK(descriptors > 0 && now == descriptors, "file descriptors return to baseline (%d -> %d)", descriptors, now);
+    const long long mapped = dspMappingBytes();
+    CHECK(mapping_bytes >= 0 && mapped == mapping_bytes,
+          "DSP mappings return to baseline (%lld -> %lld bytes)", mapping_bytes, mapped);
+}
+
+static void checkShutdown()
+{
+    std::printf("== instance shutdown\n");
+    const char* log = std::getenv("OSIRUS_TEST_LOG");
+    if (log) CHECK(setenv("OSIRUS_LOG", log, 1) == 0, "enable the diagnostic log");
+    const int threads = processEntries("/proc/self/task");
+    const int descriptors = processEntries("/proc/self/fd");
+    const long long mapping_bytes = dspMappingBytes();
+    for (int i = 0; i < 6; ++i) {
+        AEffect* early = open("Close during startup");
+        std::this_thread::sleep_for(std::chrono::milliseconds(i * 5));
+        closeEffect(early);
+        checkClosedResources(threads, descriptors, mapping_bytes);
+    }
+
+    AEffect* keeper = open("Keep active");
+    AEffect* peer = open("Close while playing");
+    CHECK(waitReady(keeper) && waitReady(peer), "both instances are ready");
+    peer->dispatcher(peer, effEditOpen, 0, 0, nullptr, 0);
+    peer->dispatcher(peer, effEditClose, 0, 0, nullptr, 0);
+    run(peer, 120, {{0x90, 60, 100}});
+    CHECK(g_rms > 1e-3, "closing the editor preserves sound (rms %.4f)", g_rms);
+    closeEffect(peer);
+    run(keeper, 120, {{0x90, 64, 100}});
+    CHECK(g_rms > 1e-3, "closing one instance preserves sound in the other (rms %.4f)", g_rms);
+    if (log)
+        CHECK(processEntries("/proc/self/fd") == descriptors + 1, "diagnostic log remains open for the live instance");
+
+    if (os_dbg_ready(keeper) && engi(keeper, "rom_count") > 1) {
+        os_dbg_engine_set(keeper, "rom_index", engi(keeper, "rom_index") == 0 ? "1" : "0");
+        for (int i = 0; i < 400 && engi(keeper, "is_loading") == 0; ++i)
+            run(keeper, 1);
+        CHECK(engi(keeper, "is_loading") == 1, "reached an active ROM switch before closing");
+    } else {
+        std::printf("  SKIP ROM switch requires two ROMs\n");
+    }
+    closeEffect(keeper);
+    checkClosedResources(threads, descriptors, mapping_bytes);
+    if (log) unsetenv("OSIRUS_LOG");
+}
 static std::vector<uint8_t> chunk(AEffect* e)
 {
     void* p = nullptr;
@@ -118,6 +209,7 @@ static std::string kbName(AEffect* e) { char b[64] = {}; os_dbg_kb_name(e, b, si
 
 int main(int argc, char** argv)
 {
+    checkShutdown();
     const char* legacyPath = argc > 1 ? argv[1] : "tests/data/legacy-0.2.11.chunk";
     const int BANK = idx("bank_index"), PRESET = idx("preset"), NEXT = idx("preset_next"), PNAME = idx("preset_name"), CUT = idx("cutoff"),
               KEY = idx("key_mode"), FMODE = idx("filter1_mode"), OCT = idx("octave_transpose"), PANIC = idx("all_notes_off"), GAIN = idx("gain"),
@@ -159,6 +251,29 @@ int main(int argc, char** argv)
     if (on <= 1e-3) std::printf("    (silent: %s; %s; %s)\n", eng(a, "loading_status").c_str(), eng(a, "engine_stats").c_str(), eng(a, "preset_name").c_str());
     CHECK(on > 1e-3, "note on is audible (rms %.4f)", on);
     CHECK(off < on, "note off decays (rms %.4f)", off);
+
+    std::printf("== initial patch without an embedded single\n");
+    a->setParameter(a, CUT, norm(CUT, 51));
+    settle(a, 300);
+    const auto initial_chunk = chunk(a);
+    const std::string initial_state(initial_chunk.begin(), initial_chunk.end());
+    const std::string single_key = "\"single\":\"";
+    CHECK(initial_state.find("\"cutoff\":51") != std::string::npos &&
+          initial_state.find(single_key) == std::string::npos, "initial patch saves cutoff 51 as a preset override");
+    AEffect* initial_restore = open("Restore initial patch");
+    CHECK(initial_restore->dispatcher(initial_restore, effSetChunk, 0, (VstIntPtr)initial_chunk.size(),
+                                      (void*)initial_chunk.data(), 0) == 1, "restore the initial patch before ROM boot");
+    CHECK(waitReady(initial_restore), "restored initial patch is ready");
+    settle(initial_restore, 300);
+    CHECK(engi(initial_restore, "cutoff") == 51 && std::lround(plainOf(initial_restore, CUT)) == 51,
+          "initial patch cutoff in engine and host (%d / %.0f)", engi(initial_restore, "cutoff"), plainOf(initial_restore, CUT));
+    const auto restored_chunk = chunk(initial_restore);
+    const std::string restored_state(restored_chunk.begin(), restored_chunk.end());
+    const auto single = restored_state.find(single_key);
+    const size_t cutoff_hex_offset = single_key.size() + 2 * 40;   // cutoff is byte 40 of the Virus single
+    CHECK(single != std::string::npos && single + cutoff_hex_offset + 2 <= restored_state.size() &&
+          restored_state.compare(single + cutoff_hex_offset, 2, "33") == 0, "the restored single contains cutoff 51");
+    closeEffect(initial_restore);
 
     std::printf("== value and option params\n");
     a->setParameter(a, CUT, norm(CUT, 64));

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <vector>
 #include <thread>
 #include <cstring>	// memcpy
@@ -60,16 +61,16 @@ Microcontroller::Microcontroller(DspSingle& _dsp, const ROMFile& _romFile, bool 
 	
 	bool failed = false;
 
-	// read all singles from ROM and copy first ROM banks to RAM banks
+	// Validate the bank contents in ROM order. Only the writable banks need copies.
 	for(uint32_t b=0; b<128 && !failed; ++b)
 	{
-		std::vector<TPreset> singles;
-
 		const auto bank = b >= g_singleRamBankCount ? b - g_singleRamBankCount : b;
+		SingleBank singles{bank, 0, {}};
+		const bool writable = m_singleBanks.size() < g_singleRamBankCount;
 
 		for(uint32_t p=0; p<m_rom.getPresetsPerBank(); ++p)
 		{
-			TPreset single;
+			TPreset single{};
 			if(!m_rom.getSingle(bank, p, single))
 				break;
 
@@ -79,24 +80,19 @@ Microcontroller::Microcontroller(DspSingle& _dsp, const ROMFile& _romFile, bool 
 				break;
 			}
 
-			singles.emplace_back(single);
+			if(writable)
+				singles.writablePresets.emplace_back(single);
+			++singles.presetCount;
 		}
-
-		if(!singles.empty())
-			m_singles.emplace_back(std::move(singles));
+		if(singles.presetCount != 0)
+			m_singleBanks.emplace_back(std::move(singles));
 	}
 
-	if(!m_singles.empty())
+	if(!m_singleBanks.empty())
 	{
-		const auto& singles = m_singles[0];
-
-		if(!singles.empty())
-		{
-			m_singleEditBuffer = singles[0];
-
-			for(auto i=0; i<static_cast<int>(std::min(singles.size(), m_singleEditBuffers.size())); ++i)
-				m_singleEditBuffers[i] = singles[i];
-		}
+		const auto& singles = m_singleBanks.front().writablePresets;
+		m_singleEditBuffer = singles.front();
+		std::copy_n(singles.begin(), std::min(singles.size(), m_singleEditBuffers.size()), m_singleEditBuffers.begin());
 	}
 
 	m_pendingSysexInput.reserve(64);
@@ -593,10 +589,10 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 
 		const auto bankIndex = toArrayIndex(_bank);
 
-		if(bankIndex < m_singles.size())
+		if(bankIndex < m_singleBanks.size())
 		{
 			// eat this, host, whoever you are. 128 single packets
-			for(uint8_t i=0; i<m_singles[bankIndex].size(); ++i)
+			for(uint8_t i=0; i<m_singleBanks[bankIndex].presetCount; ++i)
 			{
 				TPreset data;
 				const auto res = requestSingle(_bank, i, data);
@@ -910,15 +906,22 @@ bool Microcontroller::getSingle(BankNumber _bank, uint32_t _preset, TPreset& _re
 
 	const auto bank = toArrayIndex(_bank);
 	
-	if(bank >= m_singles.size())
+	if(bank >= m_singleBanks.size())
 		return false;
 
-	const auto& s = m_singles[bank];
-	
-	if(_preset >= s.size())
+	const auto& singles = m_singleBanks[bank];
+	if(_preset >= singles.presetCount)
 		return false;
 
-	_result = s[_preset];
+	if(!singles.writablePresets.empty())
+	{
+		_result = singles.writablePresets[_preset];
+		return true;
+	}
+
+	if(!m_rom.getSingle(singles.romIndex, _preset, _result))
+		return false;
+	std::fill(_result.begin() + m_rom.getSinglePresetSize(), _result.end(), 0);
 	return true;
 }
 
@@ -982,13 +985,14 @@ bool Microcontroller::writeSingle(BankNumber _bank, uint8_t _program, const TPre
 	{
 		const auto bank = toArrayIndex(_bank);
 
-		if(bank >= m_singles.size() || bank >= g_singleRamBankCount)
+		if(bank >= m_singleBanks.size() || bank >= g_singleRamBankCount)
 			return true;	// out of range
 
-		if(_program >= m_singles[bank].size())
+		auto& singles = m_singleBanks[bank].writablePresets;
+		if(_program >= singles.size())
 			return true;	// out of range
 
-		m_singles[bank][_program] = _data;
+		singles[_program] = _data;
 
 		return true;
 	}
@@ -1026,7 +1030,9 @@ bool Microcontroller::partBankSelect(const uint8_t _part, const uint8_t _value, 
 {
 	if(_part == SINGLE)
 	{
-		const auto bankIndex = static_cast<uint8_t>(toArrayIndex(fromMidiByte(_value)) % m_singles.size());
+		if(m_singleBanks.empty())
+			return false;
+		const auto bankIndex = static_cast<uint8_t>(toArrayIndex(fromMidiByte(_value)) % m_singleBanks.size());
 		m_currentBank = bankIndex;
 		return true;
 	}
