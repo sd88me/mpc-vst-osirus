@@ -3,7 +3,8 @@
 # real time. Must print OK. OSIRUS_ROMS: a folder with your Virus ROM (default ~/roms/virus/Access Virus C (am29f040b_6v6)). OSIRUS_NAME: the build's name (beta tests).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SDK="${MPC_SDK:-$HOME/mpc-plugin-builder-sdk}"
+SDK="${MPC_SDK:-$PWD/vendor/mpc-plugin-builder-sdk}"
+[ -f "$SDK/framework/mpc_plugin.h" ] || { echo "MPC Plugin SDK header missing: $SDK/framework/mpc_plugin.h" >&2; exit 1; }
 MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
 ROMS="$(cd "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" && pwd)"
 python3 tools/gen_sdk_params.py >/dev/null

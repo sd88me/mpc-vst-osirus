@@ -5,13 +5,14 @@
 #   ./build-sdk.sh            gen params, engine archive, plugin .so, folder (plugin.json, version.xml, Plugin Skins, VST/osirus/roms)
 #   ./build-sdk.sh test       tests/run.sh (ASan/UBSan, your ROM) + the builder's host_sim on a native build
 #   ./build-sdk.sh beta       the same as "Osirus 2 Beta" (uid OsrB): installs next to the release; carries your ROM
-# MPC_SDK: the plugin builder checkout. MPC_VST: mpc-vst-plugins (wrapper/engine.h). OSIRUS_ROMS: your ROM folder (default ~/roms/virus/Access Virus C (am29f040b_6v6)).
+# MPC_SDK overrides the bundled SDK. MPC_VST: mpc-vst-plugins (wrapper/engine.h). OSIRUS_ROMS: your ROM folder (default ~/roms/virus/Access Virus C (am29f040b_6v6)).
 set -euo pipefail
 roms_to() { local f; mkdir -p "$2"; for f in "$1"/*; do case "$f" in *Zone.Identifier) ;; *) cp "$f" "$2/";; esac; done; }   # Windows download marks are not ROMs
 cd "$(dirname "$0")"
-SDK="${MPC_SDK:-$HOME/mpc-plugin-builder-sdk}"
+SDK="${MPC_SDK:-$PWD/vendor/mpc-plugin-builder-sdk}"
 MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
-[ -f "$SDK/framework/mpc_plugin.h" ] || { echo "need the plugin builder (MPC_SDK)" >&2; exit 1; }
+[ -f "$SDK/framework/mpc_plugin.h" ] || { echo "MPC Plugin SDK header missing: $SDK/framework/mpc_plugin.h" >&2; exit 1; }
+SDK="$(cd -- "$SDK" && pwd)"
 IMAGE=osirus-a64-builder
 NAME="Osirus"; UID_="'O','s','r','S'"; UIDS=OsrS; SLUG=osirus
 if [ "${1:-}" = beta ]; then NAME="Osirus 2 Beta"; UID_="'O','s','r','B'"; UIDS=OsrB; SLUG=osirus2beta; fi
@@ -21,18 +22,15 @@ python3 tools/gen_sdk_params.py
 libs() { local B="$1" l; for l in libosirus_dsp.a virusLib/libvirusLib.a synthLib/libsynthLib.a baseLib/libbaseLib.a libresample/libresample.a dsp56kEmu/libdsp56kEmu.a dsp56kBase/libdsp56kBase.a asmjit/libasmjit.a vtuneSdk/libvtuneSdk.a; do printf '%s ' "$B/$l"; done; }
 
 if [ "${1:-}" = test ]; then
-  tests/run.sh
+  MPC_SDK="$SDK" tests/run.sh
   # host_sim (needs glibc >= 2.38): a plain native build, a scratch plugin folder with your ROM
   mkdir -p build/sdk-native
   g++ -std=c++17 -O2 -g -fPIC -shared -fvisibility=hidden -I"$SDK/framework" -I"$MV/wrapper" -Isrc -o build/sdk-native/osirus.so src/OsirusPlugin.cpp \
     -Wl,--start-group $(libs build/x86) -Wl,--end-group -lpthread -ldl -lm
   scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
   mkdir -p "$scratch/VST/osirus"; roms_to "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" "$scratch/VST/osirus/roms"; cp plugin.json "$scratch/"
-  HS="$SDK/.sdk-tools/host_sim"
-  if [ ! -x "$HS" ]; then   # built on first use, as the SDK's build.py does
-    mkdir -p "$SDK/.sdk-tools"
-    g++ -std=c++17 -O2 -I"$SDK/framework" -I"$SDK/tools/host-sim" -o "$HS" "$SDK/tools/host-sim/host_sim.cpp" -ldl -lpthread -lm
-  fi
+  HS=build/sdk-native/host_sim
+  g++ -std=c++17 -O2 -I"$SDK/framework" -I"$SDK/tools/host-sim" -o "$HS" "$SDK/tools/host-sim/host_sim.cpp" -ldl -lpthread -lm
   # dump: the JSON only (the emulator logs to stdout as it boots)
   MPC_PLUGIN_FOLDER="$scratch" "$HS" build/sdk-native/osirus.so dump 2>/dev/null | python3 -c '
 import json, sys
@@ -66,6 +64,7 @@ json.dump(m, open(folder + "/plugin.json", "w"), indent=2)
 open(folder + "/version.xml", "w").write('<?xml version="1.0" encoding="utf-8"?>\n<plugincontent version="1.0">\n    <version>%s.0</version>\n    <uiversion>0.1.0.0</uiversion>\n</plugincontent>\n' % m["version"])
 PY
 cp -r release/osirus/. "$FOLDER/VST/osirus/"; cp LICENSE CREDITS.md "$FOLDER/"
+if [ -f "$SDK/LICENSE" ]; then cp "$SDK/LICENSE" "$FOLDER/MPC-Plugin-SDK-LICENSE.txt"; fi
 # a beta for the device gets your ROM inside its folder (mpc_remote.py update replaces the whole folder); never a release
 if [ "${1:-}" = beta ]; then
   [ -d "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" ] && roms_to "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" "$FOLDER/VST/osirus/roms"

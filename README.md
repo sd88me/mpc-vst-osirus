@@ -136,6 +136,8 @@ tools/preview.sh X   # draw every skin page offline into vst/preview/X/
 ```
 1.x: `./build-sdk.sh` builds the plugin folder (`./build-sdk.sh test` runs the offline tests with your ROM), then `tools/package_catalog.sh` makes both
 release zips in `dist/` (no ROM, checked against the catalog rules). The 0.2.x build below is kept for reference.
+`./build-sdk.sh` and `tests/run.sh` use the bundled [MPC Plugin SDK 1.1](vendor/mpc-plugin-builder-sdk/VERSION) by default.
+Set `MPC_SDK=/path/to/mpc-plugin-builder-sdk` to test another SDK checkout.
 The MPC build uses 1024 frames per DSP audio ring. Run `OSIRUS_AUDIO_RING_FRAMES=4096 ./build-sdk.sh` to compare against the previous ring capacity.
 The native Galaxpel skin uses 17 images per knob animation. Run `OSIRUS_KNOB_FRAMES=32 ./build-sdk.sh` to compare with the denser animation.
 Building needs mpc-vst-plugins with the skin tool's `vy=` option (its main branch once PR #550 is merged). `test/engine_test.cpp` boots a ROM from
