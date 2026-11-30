@@ -24,6 +24,7 @@ json.dump(m, open(sys.argv[2], "w"), indent=2)
 PY
 cp "$SRC/VST/osirus-arm64.so" "$st/osirus.so"
 cp -r "$here/release/osirus/." "$st/extra/"; cp "$here/LICENSE" "$here/CREDITS.md" "$st/extra/"
+if [ -f "$SRC/MPC-Plugin-SDK-LICENSE.txt" ]; then cp "$SRC/MPC-Plugin-SDK-LICENSE.txt" "$st/extra/"; fi
 # nothing of the user's may ride along: only the placeholders
 if find "$st" -type f | grep -v -E 'PUT_[A-Z_]+_HERE\.txt$' | grep -i -E '/(roms|banks)/|\.(bin|syx|mid)$|favourites'; then
   echo "refusing: user files in the package" >&2; exit 1

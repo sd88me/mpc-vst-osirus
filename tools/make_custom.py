@@ -3,16 +3,19 @@
 pieces (Bebas Neue, the section icons skin/parts/icon_*.png, the knob socket skin/parts/socket.png, the knob filmstrip) and
 laid out for the MPC instead of cropped from Galaxpel's pages. The live controls go over the drawn sockets.
     make_custom.py       writes vst/custom/layout.conf, images/ and vst.json
+    make_custom.py --art-only regenerates vst/images/page_*.png for the native skin
 Colours and sizes are the constants below."""
 import json
 import os
 import shutil
+import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
-INSTALL = "--install" in __import__("sys").argv       # write the plugin's real layout (vst/layout.conf, vst/images/page_*.png)
+ART_ONLY = "--art-only" in sys.argv
+INSTALL = ART_ONLY or "--install" in sys.argv         # write to the plugin's vst/ folder
 OUT = os.path.join(ROOT, "vst") if INSTALL else os.path.join(ROOT, "vst", "custom")
 PARTS = os.path.join(ROOT, "skin", "parts")
 FONT = os.path.join(ROOT, "vst", "fonts")
@@ -406,7 +409,8 @@ row(p, 16, 1264, 400, [("knob", "osc2_shape_velocity", "OSC 2 SHAPE"), ("knob", 
                        ("knob", "fm_amount_velocity", "FM AMOUNT")])
 p.done()
 
-open(os.path.join(OUT, "layout.conf"), "w").write("\n".join(lines) + "\n")
+if not ART_ONLY:
+    open(os.path.join(OUT, "layout.conf"), "w").write("\n".join(lines) + "\n")
 if not INSTALL:
     v = json.load(open(os.path.join(ROOT, "vst", "vst.json")))
     v.update(name="Osirus Custom", layout="layout.conf", build={"root": "../..", "sources": [], "cflags": [], "libs": ["-lm"]})

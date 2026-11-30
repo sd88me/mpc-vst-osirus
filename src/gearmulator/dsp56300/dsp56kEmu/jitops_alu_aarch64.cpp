@@ -484,13 +484,10 @@ namespace dsp56k
 
 		decode_JJ_read(sPos, jj);
 
-		RegGP addOrSub(m_block);
-		RegGP carry(m_block);
+		const RegGP carry(m_block);
 		const RegGP s(m_block);
 
-		// once
-		m_asm.shl(r64(sPos), asmjit::Imm(40));
-		m_asm.sar(r64(sPos), asmjit::Imm(16));
+		m_asm.sbfiz(r64(sPos), r64(sPos), asmjit::Imm(24), asmjit::Imm(24));
 
 		m_asm.tst(r64(sPos), r64(sPos));
 		m_asm.cneg(r64(sPos), r64(sPos), asmjit::arm::CondCode::kSign);
@@ -515,7 +512,55 @@ namespace dsp56k
 				m_asm.cset(carry, asmjit::arm::CondCode::kNotSign);
 		};
 
-		// loop
+		if (_iterationCount >= 2 && _iterationCount <= 24)
+		{
+			// The first step uses the input CCR carry. From then on the carry
+			// is one exactly when the accumulator is nonnegative, so combine
+			// it with the subtracted divisor before the unrolled loop.
+			const RegGP oneMinusDivisor(m_block);
+			m_asm.mov(oneMinusDivisor, asmjit::Imm(1));
+			m_asm.sub(oneMinusDivisor, r64(sPos));
+			loopIteration(true, false);
+
+			const auto nextIteration = [&]()
+			{
+				m_asm.csel(s, r64(sPos), oneMinusDivisor, asmjit::arm::CondCode::kSign);
+				m_asm.adds(alu, s.get(), alu, asmjit::arm::lsl(1));
+			};
+			const auto finishMiddleSteps = m_asm.newLabel();
+			if (_iterationCount >= 12)
+			{
+				// The 0x400 divisor becomes 1 << 34 in the fractional domain.
+				// For -D <= a < D, one step rotates (a + D) left in 35 bits.
+				// Keep both endpoint steps for the incoming carry and final CCR.
+				constexpr unsigned width = 24 + 10 + 1;
+				constexpr uint64_t divisor = uint64_t{1} << (width - 1);
+				const auto shift = _iterationCount - 2;
+				const auto regular = m_asm.newLabel();
+				const RegGP rotated(m_block);
+				m_asm.eor(carry, r64(sPos), asmjit::Imm(divisor));
+				m_asm.cbnz(carry, regular);
+				m_asm.add(rotated, alu, r64(sPos));
+				m_asm.lsr(carry, rotated, asmjit::Imm(width));
+				m_asm.cbnz(carry, regular);
+				m_asm.ubfiz(carry, rotated, asmjit::Imm(shift), asmjit::Imm(width - shift));
+				m_asm.orr(alu, carry, rotated, asmjit::arm::lsr(width - shift));
+				m_asm.sub(alu, r64(sPos));
+				m_asm.jmp(finishMiddleSteps);
+				m_asm.bind(regular);
+			}
+			for (TWord i = 2; i < _iterationCount; ++i)
+				nextIteration();
+			m_asm.bind(finishMiddleSteps);
+
+			ccrUpdateVL();
+			m_asm.tst(alu, alu);
+			nextIteration();
+			ccr_update(CCRB_C, asmjit::arm::CondCode::kNotSign);
+			m_dspRegs.mask56(alu);
+			return;
+		}
+
 		if (_iterationCount <= 24)
 		{
 			for (TWord i = 0; i < _iterationCount - 1; ++i)

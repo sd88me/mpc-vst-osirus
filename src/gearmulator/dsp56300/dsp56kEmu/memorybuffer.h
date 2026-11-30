@@ -41,8 +41,10 @@ namespace dsp56k
 		TWord* ptrP() const { return m_p; }
 
 	private:
-		TWord* mapMem(TWord _offset, TWord _size, TWord* _ptr);
+		TWord* mapMem(TWord _offset, TWord _size, TWord* _ptr, bool _scratch = false);
+#ifdef _WIN32
 		bool unmapMem(TWord*& _ptr);
+#endif
 
 		TWord* createBasePtr(TWord _totalByteSize);
 		void freeBasePtr();

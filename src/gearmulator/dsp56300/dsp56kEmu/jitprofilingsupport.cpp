@@ -1,6 +1,7 @@
 #include "jitprofilingsupport.h"
 
 #include <fstream>
+#include <cstdlib>
 
 #include "disasm.h"
 #include "dsp.h"
@@ -31,8 +32,8 @@ namespace dsp56k
 		std::filesystem::create_directory(dir);
 		m_rootPath = dir.string();
 #elif defined(DSP56K_USE_PERF_JIT_PROFILING)
-		m_rootPath = "/tmp/dsp56300_profiling_src";
-		mkdir("/tmp", 0777);
+		const auto* sourceDirectory = std::getenv("OSIRUS_JIT_SOURCE_DIR");
+		m_rootPath = sourceDirectory && *sourceDirectory ? sourceDirectory : "/tmp/dsp56300_profiling_src";
 		mkdir(m_rootPath.c_str(), 0777);
 #endif
 
@@ -74,7 +75,11 @@ namespace dsp56k
 		if(iJIT_IsProfilingActive() != iJIT_NOTHING_RUNNING)
 			return true;
 #endif
-		return false;	// FIXME: Can we determine if we are being profiled with perf? Set to true manually for now if needed
+#ifdef DSP56K_USE_PERF_JIT_PROFILING
+		if (const char* value = std::getenv("OSIRUS_PERF_JIT"))
+			return value[0] == '1' && value[1] == '\0';
+#endif
+		return false;
 	}
 
 	void JitProfilingSupport::addJitBlock(JitBlockRuntimeData& b)

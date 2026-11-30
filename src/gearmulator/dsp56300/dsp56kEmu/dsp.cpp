@@ -280,6 +280,7 @@ namespace dsp56k
 
 	void DSP::terminate()
 	{
+		m_terminateRequested.store(true, std::memory_order_relaxed);
 		for(size_t i=0; i<perif.size(); ++i)
 			perif[i]->terminate();
 	}
@@ -1004,7 +1005,7 @@ namespace dsp56k
 
 		const auto res = mem.set(MemArea_P, _offset, _value);
 
-		if (_offset < m_opcodeCache.size() && oldValue != _value)
+		if (_offset < mem.sizeP() && oldValue != _value)
 		{
 			notifyProgramMemWrite(_offset);
 			m_jit.notifyProgramMemWrite(_offset);
@@ -1029,7 +1030,8 @@ namespace dsp56k
 
 	void DSP::notifyProgramMemWrite(TWord _offset)
 	{
-		m_opcodeCache[_offset].op = &DSP::op_ResolveCache;
+		if constexpr (!g_useJIT)
+			m_opcodeCache[_offset].op = &DSP::op_ResolveCache;
 
 #if DSP56300_DEBUGGER
 		if(m_debugger)
@@ -1275,13 +1277,17 @@ namespace dsp56k
 
 	void DSP::clearOpcodeCache()
 	{
-		m_opcodeCache.clear();
-		m_opcodeCache.resize(mem.sizeP(), {&DSP::op_ResolveCache});
+		if constexpr (!g_useJIT)
+		{
+			m_opcodeCache.clear();
+			m_opcodeCache.resize(mem.sizeP(), {&DSP::op_ResolveCache});
+		}
 	}
 
 	void DSP::clearOpcodeCache(const TWord _address)
 	{
-		m_opcodeCache[_address].op = &DSP::op_ResolveCache;
+		if constexpr (!g_useJIT)
+			m_opcodeCache[_address].op = &DSP::op_ResolveCache;
 		m_jit.notifyProgramMemWrite(_address);
 	}
 	
@@ -1459,7 +1465,7 @@ aar0=$000008 aar1=$000000 aar2=$000000 aar3=$000000
 
 	void DSP::op_Wait(const TWord)
 	{
-		while(m_pendingInterrupts.empty())
+		while(!m_terminateRequested.load(std::memory_order_relaxed) && m_pendingInterrupts.empty())
 		{
 			auto delay = perif[0]->getTargetClock();
 

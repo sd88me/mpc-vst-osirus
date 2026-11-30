@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <vector>
 #include <thread>
 
@@ -22,10 +23,15 @@ namespace dsp56k
 		}
 
 		constexpr static size_t capacity()	{ return C; }
-		bool empty() const					{ return m_readCount == m_writeCount; }
+		bool empty() const					{ return size() == 0; }
 		bool full() const					{ return size() >= C; }
-		size_t size() const					{ return m_writeCount - m_readCount; }
+		size_t size() const
+		{
+			const auto read = m_readCount.load(std::memory_order_acquire);
+			return m_writeCount.load(std::memory_order_acquire) - read;
+		}
 		size_t remaining() const			{ return (C - size()); }
+		size_t readCount() const			{ return m_readCount.load(std::memory_order_acquire); }
 
 		void push_back( const T& _val )
 		{
@@ -33,10 +39,11 @@ namespace dsp56k
 
 			m_writeSem.wait();
 
-			m_data[wrapCounter(m_writeCount)] = _val;
+			const auto write = m_writeCount.load(std::memory_order_relaxed);
+			m_data[wrapCounter(write)] = _val;
 
 			// usage need to be incremented AFTER data has been written, otherwise, reader thread would read incomplete data
-			++m_writeCount;
+			m_writeCount.store(write + 1, std::memory_order_release);
 
 			m_readSem.notify();
 		}
@@ -47,10 +54,11 @@ namespace dsp56k
 
 			m_writeSem.wait();
 
-			m_data[wrapCounter(m_writeCount)] = std::move(_val);
+			const auto write = m_writeCount.load(std::memory_order_relaxed);
+			m_data[wrapCounter(write)] = std::move(_val);
 
 			// usage need to be incremented AFTER data has been written, otherwise, reader thread would read incomplete data
-			++m_writeCount;
+			m_writeCount.store(write + 1, std::memory_order_release);
 
 			m_readSem.notify();
 		}
@@ -62,10 +70,19 @@ namespace dsp56k
 
 			m_writeSem.wait();
 
-			_fillEntry(m_data[wrapCounter(m_writeCount)]);
+			const auto write = m_writeCount.load(std::memory_order_relaxed);
+			try
+			{
+				_fillEntry(m_data[wrapCounter(write)]);
+			}
+			catch(...)
+			{
+				m_writeSem.notify();
+				throw;
+			}
 
 			// usage need to be incremented AFTER data has been written, otherwise, reader thread would read incomplete data
-			++m_writeCount;
+			m_writeCount.store(write + 1, std::memory_order_release);
 
 			m_readSem.notify();
 		}
@@ -77,11 +94,20 @@ namespace dsp56k
 
 			m_writeSem.wait(static_cast<uint32_t>(_count));
 
-			for (size_t i=0; i<_count; ++i)
-				_fillEntry(i, m_data[wrapCounter(m_writeCount)]);
+			const auto write = m_writeCount.load(std::memory_order_relaxed);
+			try
+			{
+				for (size_t i = 0; i < _count; ++i)
+					_fillEntry(i, m_data[wrapCounter(write + i)]);
+			}
+			catch(...)
+			{
+				m_writeSem.notify(static_cast<uint32_t>(_count));
+				throw;
+			}
 
 			// usage need to be incremented AFTER data has been written, otherwise, reader thread would read incomplete data
-			m_writeCount += _count;
+			m_writeCount.store(write + _count, std::memory_order_release);
 
 			m_readSem.notify(static_cast<uint32_t>(_count));
 		}
@@ -94,7 +120,7 @@ namespace dsp56k
 			_readCallback(front());
 	//		assert( !empty() && "ring buffer is already empty!" );
 
-			++m_readCount;
+			m_readCount.store(m_readCount.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 
 			m_writeSem.notify();
 		}
@@ -107,7 +133,7 @@ namespace dsp56k
 			for (size_t i=0; i<_count; ++i)
 			{
 				_readCallback(i, front());
-				++m_readCount;
+				m_readCount.store(m_readCount.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 			}
 
 			m_writeSem.notify(static_cast<uint32_t>(_count));
@@ -120,7 +146,7 @@ namespace dsp56k
 			T res = std::move(front());
 	//		assert( !empty() && "ring buffer is already empty!" );
 
-			++m_readCount;
+			m_readCount.store(m_readCount.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 
 			m_writeSem.notify();
 
@@ -139,12 +165,12 @@ namespace dsp56k
 
 		const T& front() const
 		{
-			return m_data[wrapCounter(m_readCount)];
+			return m_data[wrapCounter(m_readCount.load(std::memory_order_relaxed))];
 		}
 		
 		T& front()
 		{
-			return m_data[wrapCounter(m_readCount)];
+			return m_data[wrapCounter(m_readCount.load(std::memory_order_relaxed))];
 		}
 
 		void clear()
@@ -184,7 +210,7 @@ namespace dsp56k
 
 		void convertIdx( size_t& _i ) const
 		{
-			_i += m_readCount;
+			_i += m_readCount.load(std::memory_order_relaxed);
 
 			_i &= C-1;
 		}
@@ -202,8 +228,8 @@ namespace dsp56k
 
 		MemoryBuffer		m_data;
 
-		size_t				m_writeCount;
-		size_t				m_readCount;
+		std::atomic<size_t>	m_writeCount;
+		std::atomic<size_t>	m_readCount;
 
 		typedef std::conditional_t<Lock, SpscSemaphoreWithCount, NopSemaphore> Sem;
 

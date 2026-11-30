@@ -1,9 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
-#include <array>
+#include <memory>
 #include <cstring> // memcpy
 
 #include "fastmath.h"
@@ -89,6 +91,9 @@ namespace dsp56k
 			const Slot& operator[](size_t _index) const			{ return m_data[_index]; }
 			Slot& operator[](size_t _index)						{ return m_data[_index]; }
 
+			const Slot* data() const { return m_data.data(); }
+			Slot* data() { return m_data.data(); }
+
 			[[nodiscard]] uint32_t size() const					{ return m_slotCount; }
 			bool empty() const									{ return 0 == size(); }
 			void clear()										{ m_slotCount = 0; }
@@ -109,6 +114,53 @@ namespace dsp56k
 		using TxFrame = Frame<TxSlot>;
 		using RxFrame = Frame<RxSlot>;
 
+	private:
+		template<typename FullFrame>
+		class QueuedFrame
+		{
+		public:
+			void store(const FullFrame& _frame)
+			{
+				const auto count = _frame.size();
+				const auto inlineCount = std::min(count, InlineSlots);
+				const auto extraCount = count - inlineCount;
+				if(extraCount > m_extraCapacity)
+				{
+					m_extra.reset(new Slot[extraCount]);
+					m_extraCapacity = extraCount;
+				}
+
+				std::memcpy(m_inline.data(), _frame.data(), inlineCount * sizeof(Slot));
+				if(extraCount)
+					std::memcpy(m_extra.get(), _frame.data() + InlineSlots, extraCount * sizeof(Slot));
+				m_count = count;
+			}
+
+			void load(FullFrame& _frame) const
+			{
+				const auto inlineCount = std::min(m_count, InlineSlots);
+				const auto extraCount = m_count - inlineCount;
+				_frame.resize(m_count);
+				std::memcpy(_frame.data(), m_inline.data(), inlineCount * sizeof(Slot));
+				if(extraCount)
+					std::memcpy(_frame.data() + InlineSlots, m_extra.get(), extraCount * sizeof(Slot));
+			}
+
+			void clear() { m_count = 0; }
+
+		private:
+			static constexpr uint32_t InlineSlots = 2;
+			using Slot = typename FullFrame::Slot;
+
+			std::array<Slot, InlineSlots> m_inline;
+			// Keep spill storage when this queue cell is reused for another wide frame.
+			std::unique_ptr<Slot[]> m_extra;
+			uint32_t m_count = 0;
+			uint32_t m_extraCapacity = 0;
+		};
+
+	public:
+
 		Audio() : m_callback([](Audio*) {}) {}
 
 		void terminate();
@@ -122,7 +174,7 @@ namespace dsp56k
 		void writeEmptyAudioIn(const size_t _len)
 		{
 			for (size_t i = 0; i < _len; ++i)
-				m_audioInputs.push_back({});
+				m_audioInputs.emplace_back([](auto& _queued) { _queued.clear(); });
 		}
 
 		template<typename T>
@@ -135,6 +187,7 @@ namespace dsp56k
 		template<typename T, typename TFunc>
 		void processAudioInput(const uint32_t _frames, const size_t _latency, const TFunc& _createRxFrame)
 		{
+			RxFrame frame;
 			for (uint32_t s = 0; s < _frames; ++s)
 			{
 				// INPUT
@@ -143,7 +196,7 @@ namespace dsp56k
 				{
 					// a latency increase on the input means to feed additional zeroes into it
 					m_audioInputs.waitNotFull();
-					m_audioInputs.push_back({});
+					m_audioInputs.emplace_back([](auto& _queued) { _queued.clear(); });
 
 					++m_latency;
 				}
@@ -154,9 +207,11 @@ namespace dsp56k
 				}
 				else
 				{
-					m_audioInputs.emplace_back([&](RxFrame& _frame)
+					m_audioInputs.emplace_back([&](auto& _queued)
 					{
-						_createRxFrame(s, _frame);
+						frame.clear();
+						_createRxFrame(s, frame);
+						_queued.store(frame);
 					});
 				}
 			}
@@ -193,12 +248,14 @@ namespace dsp56k
 		template<typename T, typename TFunc>
 		void processAudioOutput(const uint32_t _frames, const TFunc& _readOutputCbk)
 		{
+			TxFrame frame;
 			for (uint32_t i = 0; i < _frames; ++i)
 			{
 				m_audioOutputs.waitNotEmpty();
-				m_audioOutputs.pop_front([&](TxFrame& _frame)
+				m_audioOutputs.pop_front([&](const auto& _queued)
 				{
-					_readOutputCbk(i, _frame);
+					_queued.load(frame);
+					_readOutputCbk(i, frame);
 				});
 			}
 		}
@@ -248,11 +305,17 @@ namespace dsp56k
 		const auto& getAudioInputs() const { return m_audioInputs; }
 		const auto& getAudioOutputs() const { return m_audioOutputs; }
 
-		auto& getAudioInputs() { return m_audioInputs; }
-		auto& getAudioOutputs() { return m_audioOutputs; }
+		void discardAudioOutput()
+		{
+			m_audioOutputs.pop_front([](const auto&) {});
+		}
 
 	public:
-		static constexpr uint32_t RingBufferSize = 4096;   // MPC port: was 8192 * 4 (~20 MB per audio interface, four per DSP); the engine feeds 128-frame blocks
+#ifdef DSP56K_AUDIO_RING_FRAMES
+		static constexpr uint32_t RingBufferSize = DSP56K_AUDIO_RING_FRAMES;
+#else
+		static constexpr uint32_t RingBufferSize = 4096;
+#endif
 
 	protected:
 		void readRXimpl(RxFrame& _values);
@@ -274,8 +337,9 @@ namespace dsp56k
 			FrameSyncChannelRight = 0
 		};
 
-		RingBuffer<RxFrame, RingBufferSize, true, false> m_audioInputs;
-		RingBuffer<TxFrame, RingBufferSize, true, false> m_audioOutputs;
+		std::atomic<bool> m_terminated{false};
+		RingBuffer<QueuedFrame<RxFrame>, RingBufferSize, true, false> m_audioInputs;
+		RingBuffer<QueuedFrame<TxFrame>, RingBufferSize, true, false> m_audioOutputs;
 		size_t m_latency = 0;
 	};
 }

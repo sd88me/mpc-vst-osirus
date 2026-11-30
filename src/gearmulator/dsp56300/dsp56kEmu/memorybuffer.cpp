@@ -91,7 +91,7 @@ namespace dsp56k
 
 		// The Windows way: Allocate a buffer via VirtualAlloc, release it before mapping any buffer but keep the base ptr. Use that base ptr to map views and pray that they re still free to use
 		// The Linux way: Allocate a buffer via mmap, keep that buffer and use subsequent mmaps to grab a portion of the existing buffer
-		auto* basePtr = createBasePtr(totalAddressRange * sizeof(TWord));
+		auto* basePtr = createBasePtr(totalAddressRange);
 
 		if(!basePtr)
 			return;
@@ -143,13 +143,17 @@ namespace dsp56k
 		hostWordOffset += externalAreaSize;
 
 		auto actualDspAddress = _externalMemAddress + externalAreaSize;
+#ifdef __linux__
+		const TWord scratchBytes = (totalDspAreaSize - actualDspAddress) * sizeof(TWord);
+		TWord* const scratchStarts[] = {hostPtrX, hostPtrY, hostPtrP};
+#endif
 		while(actualDspAddress < totalDspAreaSize)
 		{
 			auto size = std::min(totalDspAreaSize - actualDspAddress, invalidDspMemoryBlockSize);
 
-			const auto px = mapMem(hostWordOffset, size, hostPtrX);
-			const auto py = mapMem(hostWordOffset, size, hostPtrY);
-			const auto pp = mapMem(hostWordOffset, size, hostPtrP);
+			const auto px = mapMem(hostWordOffset, size, hostPtrX, true);
+			const auto py = mapMem(hostWordOffset, size, hostPtrY, true);
+			const auto pp = mapMem(hostWordOffset, size, hostPtrP, true);
 
 			if(!px || !py || !pp)
 				return;
@@ -160,6 +164,24 @@ namespace dsp56k
 
 			actualDspAddress += invalidDspMemoryBlockSize;
 		}
+
+#ifdef __linux__
+		if(scratchBytes)
+		{
+			for(auto* start : scratchStarts)
+			{
+				// The MPC host can lock future mappings. Drop that lock before
+				// making the scratch aliases accessible so unused pages stay sparse.
+				if(munlock(start, scratchBytes) != 0)
+					LOG("Failed to unlock DSP scratch memory, err=" << errno);
+				if(mprotect(start, scratchBytes, PROT_READ | PROT_WRITE) != 0)
+				{
+					LOG("Failed to enable DSP scratch memory, err=" << errno);
+					return;
+				}
+			}
+		}
+#endif
 
 		// test if its working
 
@@ -219,18 +241,20 @@ namespace dsp56k
 
 	MemoryBuffer::~MemoryBuffer()
 	{
+#ifdef _WIN32
 		while(!m_mappedSizes.empty())
 		{
 			auto addr = m_mappedSizes.begin()->first;
 			unmapMem(addr);
 		}
+#endif
 
 		freeBasePtr();
 
 		destroyFileMapping();
 	}
 #ifdef _WIN32
-	TWord* MemoryBuffer::mapMem(TWord _offset, TWord _size, TWord* _ptr)
+	TWord* MemoryBuffer::mapMem(TWord _offset, TWord _size, TWord* _ptr, bool)
 	{
 		auto* p = static_cast<TWord*>(MapViewOfFileEx(m_hFileMapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, _offset * sizeof(TWord), _size * sizeof(TWord), _ptr));
 		if(p == _ptr)
@@ -280,13 +304,19 @@ namespace dsp56k
 		m_hFileMapping = InvalidHandle;
 	}
 #else
-	TWord* MemoryBuffer::mapMem(TWord _offset, TWord _size, TWord* _ptr)
+	TWord* MemoryBuffer::mapMem(TWord _offset, TWord _size, TWord* _ptr, bool _scratch)
 	{
 		errno = 0;
-		auto* p = static_cast<TWord*>(mmap(_ptr, _size * sizeof(TWord), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, m_hFileMapping, _offset * sizeof(TWord)));
+		int protection = PROT_READ | PROT_WRITE;
+#ifdef __linux__
+		if(_scratch)
+			protection = PROT_NONE;
+#else
+		(void)_scratch;
+#endif
+		auto* p = static_cast<TWord*>(mmap(_ptr, _size * sizeof(TWord), protection, MAP_SHARED | MAP_FIXED, m_hFileMapping, _offset * sizeof(TWord)));
 		if(p == _ptr)
 		{
-			// MPC port: no mlock (it made the whole mirror resident, ~64 MB per DSP; nothing swaps on the device anyway)
 			m_mappedSizes.insert(std::make_pair(p, _size));
 			return p;
 		}
@@ -295,27 +325,10 @@ namespace dsp56k
 		return nullptr;
 	}
 
-	bool MemoryBuffer::unmapMem(TWord*& _ptr)
-	{
-		auto it = m_mappedSizes.find(_ptr);
-		if(it == m_mappedSizes.end())
-		{
-			LOG("FAILED to unmap memory, pointer not found in map");
-			return false;
-		}
-		munlock(_ptr, it->second * sizeof(TWord));
-		const auto res = munmap(_ptr, it->second * sizeof(TWord)) == 0;
-		m_mappedSizes.erase(it);
-		_ptr = nullptr;
-		if(!res)
-			LOG("FAILED to unmap memory, err " << errno);
-		return res;
-	}
-
 	TWord* MemoryBuffer::createBasePtr(const TWord _totalByteSize)
 	{
-		auto* ptr = mmap(nullptr, _totalByteSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, InvalidHandle, 0);
-		if(!ptr)
+		auto* ptr = mmap(nullptr, _totalByteSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, InvalidHandle, 0);
+		if(ptr == MAP_FAILED)
 		{
 			LOG("mmap failed, failed to create base ptr");
 			return nullptr;
@@ -329,11 +342,9 @@ namespace dsp56k
 	{
 		if(m_basePtr == nullptr)
 			return;
-		/* as we remapped the whole block, we do not need to free the block as a whole again as we already did by unmapping our chunks
-		errno = 0;
+		// Release the MAP_FIXED views and any reservation left by a partial setup in one call.
 		if(munmap(m_basePtr, m_basePtrSize))
 			LOG("Failed to unmap base ptr, err=" << errno);
-		*/
 		m_basePtr = nullptr;
 		m_basePtrSize = 0;
 	}
@@ -355,7 +366,11 @@ namespace dsp56k
 		}
 		shm_unlink(n);
 		if(ftruncate(fd, _neededByteSize))
+		{
 			LOG("Failed to truncate to size of " << _neededByteSize);
+			close(fd);
+			return InvalidHandle;
+		}
 		return fd;
 	}
 

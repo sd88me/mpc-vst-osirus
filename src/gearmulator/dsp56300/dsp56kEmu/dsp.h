@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "disasm.h"
 #include "dspconfig.h"
 #include "dspregs.h"
@@ -155,6 +157,7 @@ namespace dsp56k
 		Disassembler	m_disasm;
 
 		DebuggerInterface*	m_debugger = nullptr;
+		std::atomic<bool>	m_terminateRequested{false};
 
 		// _____________________________________________________________________________
 		// implementation

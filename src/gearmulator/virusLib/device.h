@@ -49,8 +49,9 @@ namespace virusLib
 		uint32_t getChannelCountOut() override;
 
 		static void createDspInstances(DspSingle*& _dspA, DspSingle*& _dspB, const ROMFile& _rom, float _samplerate);
-		static std::thread bootDSP(DspSingle& _dsp, const ROMFile& _rom, bool _createDebugger);
-		static void bootDSPs(DspSingle* _dspA, DspSingle* _dspB, const ROMFile& _rom, bool _createDebugger);
+		static std::shared_ptr<const std::atomic<bool>> bootDSP(DspSingle& _dsp, const ROMFile& _rom, bool _createDebugger);
+		static void bootDSPs(DspSingle* _dspA, DspSingle* _dspB, const ROMFile& _rom, bool _createDebugger,
+			const std::atomic<bool>* _shutdown = nullptr);
 		
 		bool setDspClockPercent(uint32_t _percent) override;
 		uint32_t getDspClockPercent() const override;

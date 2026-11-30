@@ -3,7 +3,7 @@ project(synthLib)
 
 set(SYNTHLIB_DEMO_MODE OFF CACHE BOOL "Demo Mode" FORCE)
 
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/buildconfig.h.in ${CMAKE_CURRENT_SOURCE_DIR}/buildconfig.h)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/buildconfig.h.in ${CMAKE_CURRENT_SOURCE_DIR}/buildconfig.h NEWLINE_STYLE LF)
 
 add_library(synthLib STATIC)
 

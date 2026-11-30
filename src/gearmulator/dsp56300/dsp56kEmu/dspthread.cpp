@@ -120,7 +120,7 @@ namespace dsp56k
 				const auto iBegin = m_dsp.getInstructionCounter();
 				const auto cBegin = m_dsp.getCycles();
 
-				for(size_t i=0; i<128; i += 8)
+				for(size_t i=0; i<128 && m_runThread; i += 8)
 				{
 					m_dsp.exec();
 					m_dsp.exec();
@@ -186,7 +186,5 @@ namespace dsp56k
 		}
 
 		m_dsp.setDebugger(m_nextDebugger);
-
-		m_runThread = true;
 	}
 }

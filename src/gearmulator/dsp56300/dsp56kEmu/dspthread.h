@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <memory>
@@ -22,6 +23,7 @@ namespace dsp56k
 		~DSPThread();
 		void join();
 		void terminate();
+		std::thread::native_handle_type nativeHandle() { return m_thread->native_handle(); }
 
 		std::mutex& mutex() { return m_mutex; }
 
@@ -50,7 +52,7 @@ namespace dsp56k
 		std::mutex m_mutex;
 		std::unique_ptr<std::thread> m_thread;
 
-		bool m_runThread;
+		std::atomic<bool> m_runThread;
 
 		Callback m_callback;
 
