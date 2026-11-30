@@ -1,8 +1,16 @@
 # Osirus for MPC (Gen2)
 
-This fork of [sd88me/mpc-vst-osirus](https://github.com/sd88me/mpc-vst-osirus) reduces memory use in the DSP and skin and improves
-resource cleanup when an instance closes. The build instructions below apply to this fork. The Releases link in the Install section
-points to the original project's builds.
+> [!NOTE]
+> **What's changed in this fork**
+>
+> - Smaller DSP allocations and a lighter Galaxpel skin reduce memory use.
+> - Removing an instance releases its DSP mappings and stops its background workers.
+> - Edited presets survive project save and restore while the DSP is starting.
+>
+> [Changelog](CHANGELOG.md) · [MPC memory measurements](docs/memory-benchmark.md)
+
+This is a fork of [sd88me/mpc-vst-osirus](https://github.com/sd88me/mpc-vst-osirus). The build instructions below apply to this fork.
+The Releases link in the Install section points to the original project's builds.
 
 An emulation of the Access Virus A, B and C synthesizers as a native VST2 instrument for **Akai MPC Gen2** standalone devices (MPC Live III
 and kin: aarch64, MPC OS 3.x), with a touchscreen skin and Q-Link control on every page. It runs the original Virus firmware on
