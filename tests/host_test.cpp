@@ -25,6 +25,7 @@ extern "C" AEffect* VSTPluginMain(audioMasterCallback);
 extern "C" void os_dbg_tick(AEffect*);
 extern "C" int os_dbg_ready(AEffect*);
 extern "C" void os_dbg_bounce_time(AEffect*, int64_t);
+extern "C" bool os_dbg_offline(AEffect*);
 extern "C" int os_dbg_engine(AEffect*, const char*, char*, int);
 extern "C" void os_dbg_engine_set(AEffect*, const char*, const char*);
 
@@ -219,7 +220,14 @@ static void checkBounceTiming(int rate)
         else CHECK(std::abs(delays[0] - firstTake[0]) <= frames,
                    "two automatic bounces have repeatable first-note timing at %d Hz", rate);
         g_bpm = 0;
-        e->dispatcher(e, effStopProcess, 0, 0, nullptr, 0);
+        if (take == 0) {
+            e->dispatcher(e, effStopProcess, 0, 0, nullptr, 0);
+        } else {
+            CHECK(os_dbg_offline(e), "automatic bounce is active before host suspension");
+            e->dispatcher(e, effMainsChanged, 0, 0, nullptr, 0);
+            CHECK(!os_dbg_offline(e), "host suspension ends a bounce without effStopProcess");
+            e->dispatcher(e, effMainsChanged, 0, 1, nullptr, 0);
+        }
     }
 
     unsigned late = 1, dropped = 1;
@@ -227,16 +235,17 @@ static void checkBounceTiming(int rate)
           late == 0 && dropped == 0, "offline MIDI hits its DSP sample targets (%u late, %u dropped)", late, dropped);
     std::sscanf(eng(e, "engine_stats").c_str(), "DROPOUTS %d", &after);
     CHECK(before >= 0 && before == after, "automatic bounce adds no underruns at %d Hz (%d -> %d)", rate, before, after);
-    g_process_level = 2;
     g_rate = 44100;
     os_dbg_bounce_time(e, 0);
     run(e, 20);
+    CHECK(!os_dbg_offline(e), "level-0 playback resumes in real time after suspension");
     int liveOnset = -1;
     run(e, 40, {{0x90, 48, 100}}, frames, true, &liveOnset);
     run(e, 40, {{0x80, 48, 0}});
     CHECK(liveOnset >= 0 && liveOnset < rate / 20, "live after bounce at %d Hz (%d frames)", rate, liveOnset);
     CHECK(eng(e, "debug_info").find("reserve=512") != std::string::npos, "live releases still select the 512-frame reserve");
     closeEffect(e);
+    g_process_level = 2;
 }
 
 static long long dspMappingBytes()

@@ -99,7 +99,6 @@ typedef struct plugin_api_v2 {
  * ===================================================================== */
 
 #define DEVICE_RATE         46875.0f
-#define AUDIO_RING_SIZE     8192
 #define EMU_CHUNK           64
 #define OUTPUT_GAIN         0.7f
 /* Headroom. A hot Virus patch (several voices, high velocity) clips the emulated Virus's own output stage, before OUTPUT LEVEL can act: the
@@ -112,9 +111,14 @@ typedef struct plugin_api_v2 {
 #define MIDI_FIFO_SIZE      4096  /* bytes */
 static constexpr int startupReserve = 768;
 static constexpr int playingReserve = 512;
+static constexpr int resampleMaxOut = EMU_CHUNK + 4;
+// The producer stops at the reserve or the offline request, plus at most one chunk.
+static constexpr int AUDIO_RING_SIZE = 1024;
 #define VIRUS_STATE_VERSION 3
 
 static_assert(startupReserve % EMU_CHUNK == 0, "The startup prefill writes whole chunks");
+static_assert(std::max(startupReserve, playingReserve) + resampleMaxOut < AUDIO_RING_SIZE,
+              "The stereo ring must hold both reserves and the final producer chunk");
 static_assert(std::atomic<int>::is_always_lock_free && sizeof(std::atomic<int>) == 4,
               "Linux futexes require a 32-bit lock-free word");
 
@@ -1045,7 +1049,6 @@ struct virus_instance_t {
 
 /* Resample ratio: 46875 Hz source → 44100 Hz output */
 static constexpr double RESAMPLE_RATIO = 46875.0 / 44100.0;
-#define RESAMPLE_MAX_OUT (EMU_CHUNK + 4)
 
 typedef struct {
     double phase;          /* fractional read position in source samples */
@@ -2044,9 +2047,9 @@ static void child_main_impl(virus_shm_t *shm) {
 
             /* Resample 46875→44100 (4-point cubic) */
             float gain = ((shm->gain_percent > 0) ? (shm->gain_percent / 100.0f) : OUTPUT_GAIN) * HEADROOM_MAKEUP;
-            int16_t resampled[RESAMPLE_MAX_OUT * 2];
+            int16_t resampled[resampleMaxOut * 2];
             int out_count = resample_block(&rs, proc_l, proc_r, EMU_CHUNK, gain,
-                                           resampled, RESAMPLE_MAX_OUT);
+                                           resampled, resampleMaxOut);
 
             /* Write to shared ring buffer */
             if (shm_ring_free(shm) < out_count) continue;

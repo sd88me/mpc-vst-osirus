@@ -844,6 +844,13 @@ VstIntPtr osDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr va
         p->bounce_.stop();
         p->stopOffline();
     }
+    if (opcode == effMainsChanged && value == 0 && e->object) {
+        auto* p = static_cast<OsirusPlugin*>(e->object);
+        if (p->offline_) {
+            p->bounce_.cancel();
+            p->stopOffline();
+        }
+    }
     if (opcode == effSetBlockSize && value > 0 && e->object) static_cast<OsirusPlugin*>(e->object)->bounce_.setBlockSize();
     if (opcode == effSetChunk && e->object && ptr && value > 0)
     {
@@ -868,6 +875,7 @@ VstIntPtr osDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr va
 
 #ifdef OSIRUS_TEST   // offline test hooks (tests/host_test.cpp); absent from the release build
 extern "C" MPC_EXPORT void os_dbg_bounce_time(AEffect* e, int64_t time) { static_cast<OsirusPlugin*>(e->object)->testBounceTime_ = time; }
+extern "C" MPC_EXPORT bool os_dbg_offline(AEffect* e) { return static_cast<OsirusPlugin*>(e->object)->offline_; }
 extern "C" MPC_EXPORT void os_dbg_tick(AEffect* e) { static_cast<OsirusPlugin*>(e->object)->dbgTick(); }
 extern "C" MPC_EXPORT int os_dbg_ready(AEffect* e) { return static_cast<OsirusPlugin*>(e->object)->dbgReady() ? 1 : 0; }
 extern "C" MPC_EXPORT int os_dbg_engine(AEffect* e, const char* key, char* out, int n)
