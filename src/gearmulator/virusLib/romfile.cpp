@@ -6,6 +6,8 @@
 
 #include "unpacker.h"
 
+#include "baseLib/filesystem.h"
+
 #include "dsp56kEmu/dsp.h"
 #include "dsp56kBase/logging.h"
 
@@ -19,10 +21,40 @@ namespace virusLib
 
 ROMFile::ROMFile(std::vector<uint8_t> _data, std::string _name, const DeviceModel _model/* = DeviceModel::ABC*/) : m_model(_model), m_romFileName(std::move(_name)), m_romFileData(std::move(_data))
 {
+	// read the raw image before initialize() clears it, so hash and version identify content, not validity
+	if(!m_romFileData.empty())
+	{
+		m_romDataHash = baseLib::MD5(m_romFileData);
+		m_osVersion = readOsVersion(m_romFileData);
+	}
+
 	if(initialize())
 		return;
 	m_romFileData.clear();
 	m_bootRom.size = 0;
+}
+
+std::string ROMFile::readOsVersion(const std::vector<uint8_t>& _data)
+{
+	// examples
+	// A: (C)ACCESS [08-20-2001-16:58:54][v280g]
+	// B: (C)ACCESS [12-23-2003-14:43:27][VB_490T]
+	// C: (C)ACCESS [11-10-2003-12:15:42][vc_650b]
+
+	const std::string key = "(C)ACCESS [";
+	const auto result = std::search(_data.begin(), _data.end(), std::begin(key), std::end(key));
+	if(result == _data.end())
+		return {};
+
+	const auto bracketOpen = std::find(result + static_cast<int32_t>(key.size()) + 1, _data.end(), '[');
+	if(bracketOpen == _data.end())
+		return {};
+
+	const auto bracketClose = std::find(bracketOpen + 1, _data.end(), ']');
+	if(bracketClose == _data.end())
+		return {};
+
+	return baseLib::filesystem::lowercase(std::string(bracketOpen + 1, bracketClose));
 }
 
 ROMFile ROMFile::invalid()
@@ -57,6 +89,13 @@ bool ROMFile::initialize()
 
 	m_bootRom.size = chunks[0].items[0];
 	m_bootRom.offset = chunks[0].items[1];
+
+	if(chunks[0].items.size() < m_bootRom.size + 2)	// truncated or not a boot rom chunk at all
+	{
+		LOG("Invalid ROM, boot rom of size " << m_bootRom.size << " does not fit into the first chunk");
+		return false;
+	}
+
 	m_bootRom.data = std::vector<uint32_t>(m_bootRom.size);
 
 	// The first chunk contains the bootrom
@@ -215,8 +254,10 @@ std::vector<ROMFile::Chunk> ROMFile::readChunks(std::istream& _file) const
 		_file.read(reinterpret_cast<char*>(&chunk.size1), 1);
 		_file.read(reinterpret_cast<char*>(&chunk.size2), 1);
 
-		if(i == 0 && chunk.chunk_id == 3 && lastChunkId == 4)	// Virus A and old Virus B OSs have one chunk less
-			lastChunkId = 3;
+		// Virus A and old Virus B OSs have fewer chunks, the first chunk id tells how many
+		// (OS 2.8 starts at 3, OS 2.52 at 2)
+		if(i == 0 && lastChunkId == 4 && chunk.chunk_id < lastChunkId)
+			lastChunkId = chunk.chunk_id;
 
 		if(chunk.chunk_id != lastChunkId - i)
 			return {};
@@ -322,7 +363,7 @@ bool ROMFile::loadPresetFile(std::istream& _file, DeviceModel _model)
 	return true;
 }
 
-std::shared_ptr<const std::atomic<bool>> ROMFile::bootDSP(DspSingle& _dsp) const
+std::thread ROMFile::bootDSP(DspSingle& _dsp) const
 {
 	return _dsp.boot(m_bootRom, m_commandStream);
 }

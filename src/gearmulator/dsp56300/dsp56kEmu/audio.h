@@ -6,10 +6,12 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
+#include <array>
 #include <cstring> // memcpy
 
-#include "fastmath.h"
-#include "ringbuffer.h"
+#include "dsp56kBase/fastmath.h"
+#include "dsp56kBase/ringbuffer.h"
 #include "utils.h"
 
 namespace dsp56k
@@ -49,7 +51,7 @@ namespace dsp56k
 	class Audio
 	{
 	public:
-		static constexpr uint32_t MaxSlotsPerFrame = 16;
+		static constexpr uint32_t MaxSlotsPerFrame = 32;
 		static constexpr uint32_t TxRegisterCount = 6;
 		static constexpr uint32_t RxRegisterCount = 4;
 
@@ -91,9 +93,6 @@ namespace dsp56k
 			const Slot& operator[](size_t _index) const			{ return m_data[_index]; }
 			Slot& operator[](size_t _index)						{ return m_data[_index]; }
 
-			const Slot* data() const { return m_data.data(); }
-			Slot* data() { return m_data.data(); }
-
 			[[nodiscard]] uint32_t size() const					{ return m_slotCount; }
 			bool empty() const									{ return 0 == size(); }
 			void clear()										{ m_slotCount = 0; }
@@ -114,67 +113,40 @@ namespace dsp56k
 		using TxFrame = Frame<TxSlot>;
 		using RxFrame = Frame<RxSlot>;
 
-	private:
-		template<typename FullFrame>
-		class QueuedFrame
-		{
-		public:
-			void store(const FullFrame& _frame)
-			{
-				const auto count = _frame.size();
-				const auto inlineCount = std::min(count, InlineSlots);
-				const auto extraCount = count - inlineCount;
-				if(extraCount > m_extraCapacity)
-				{
-					m_extra.reset(new Slot[extraCount]);
-					m_extraCapacity = extraCount;
-				}
+		// Callbacks receive a frame and a mutable frame index reference.
+		// The frame index is owned by Audio and initialized to 0.
+		// Callbacks are free to read and modify it to track position.
+		using ReadRxCallback = std::function<void(uint64_t&, RxFrame&)>;
+		using WriteTxCallback = std::function<void(uint64_t&, const TxFrame&)>;
 
-				std::memcpy(m_inline.data(), _frame.data(), inlineCount * sizeof(Slot));
-				if(extraCount)
-					std::memcpy(m_extra.get(), _frame.data() + InlineSlots, extraCount * sizeof(Slot));
-				m_count = count;
-			}
-
-			void load(FullFrame& _frame) const
-			{
-				const auto inlineCount = std::min(m_count, InlineSlots);
-				const auto extraCount = m_count - inlineCount;
-				_frame.resize(m_count);
-				std::memcpy(_frame.data(), m_inline.data(), inlineCount * sizeof(Slot));
-				if(extraCount)
-					std::memcpy(_frame.data() + InlineSlots, m_extra.get(), extraCount * sizeof(Slot));
-			}
-
-			void clear() { m_count = 0; }
-
-		private:
-			static constexpr uint32_t InlineSlots = 2;
-			using Slot = typename FullFrame::Slot;
-
-			std::array<Slot, InlineSlots> m_inline;
-			// Keep spill storage when this queue cell is reused for another wide frame.
-			std::unique_ptr<Slot[]> m_extra;
-			uint32_t m_count = 0;
-			uint32_t m_extraCapacity = 0;
-		};
-
-	public:
-
-		Audio() : m_callback([](Audio*) {}) {}
+		explicit Audio(bool _useRingBuffers = true);
 
 		void terminate();
 
-		void setCallback(const AudioCallback& _ac, const int _callbackSamples)
+		// Published like setCallback() below: voice expansion swaps them while the DSP thread may be inside one
+		void setReadRxCallback(ReadRxCallback _callback) { publish(m_readRxCallback, m_readRxCallbacks, std::move(_callback)); }
+		void setWriteTxCallback(WriteTxCallback _callback) { publish(m_writeTxCallback, m_writeTxCallbacks, std::move(_callback)); }
+
+		bool hasRingBuffers() const { return m_useRingBuffers; }
+
+		// The DSP thread calls the current callback from writeTXimpl while the host thread swaps it
+		// here (boot hand-off, terminate()). Assigning the std::function in place let the DSP thread
+		// observe it mid-swap and throw bad_function_call, which nothing catches on a DSP thread, so
+		// the process aborted. Publish an immutable new callback with one atomic store instead and
+		// keep the replaced ones alive - setCallback is a boot/teardown operation, a handful of calls
+		// per instance, and only ever from the host/UC thread.
+		void setCallback(const AudioCallback& _ac)
 		{
-			m_callbackSamples = _callbackSamples;
-			m_callback = _ac ? _ac : [](Audio*) {};
+			auto cb = std::make_unique<AudioCallback>(_ac ? _ac : AudioCallback([](Audio*) {}));
+			auto* const c = cb.get();
+			m_callbacks.emplace_back(std::move(cb));
+			m_callback.store(c, std::memory_order_release);
 		}
 
 		void writeEmptyAudioIn(const size_t _len)
 		{
 			for (size_t i = 0; i < _len; ++i)
-				m_audioInputs.emplace_back([](auto& _queued) { _queued.clear(); });
+				m_audioInputs.push_back({});
 		}
 
 		template<typename T>
@@ -187,7 +159,6 @@ namespace dsp56k
 		template<typename T, typename TFunc>
 		void processAudioInput(const uint32_t _frames, const size_t _latency, const TFunc& _createRxFrame)
 		{
-			RxFrame frame;
 			for (uint32_t s = 0; s < _frames; ++s)
 			{
 				// INPUT
@@ -196,7 +167,7 @@ namespace dsp56k
 				{
 					// a latency increase on the input means to feed additional zeroes into it
 					m_audioInputs.waitNotFull();
-					m_audioInputs.emplace_back([](auto& _queued) { _queued.clear(); });
+					m_audioInputs.push_back({});
 
 					++m_latency;
 				}
@@ -207,11 +178,9 @@ namespace dsp56k
 				}
 				else
 				{
-					m_audioInputs.emplace_back([&](auto& _queued)
+					m_audioInputs.emplace_back([&](RxFrame& _frame)
 					{
-						frame.clear();
-						_createRxFrame(s, frame);
-						_queued.store(frame);
+						_createRxFrame(s, _frame);
 					});
 				}
 			}
@@ -248,15 +217,18 @@ namespace dsp56k
 		template<typename T, typename TFunc>
 		void processAudioOutput(const uint32_t _frames, const TFunc& _readOutputCbk)
 		{
-			TxFrame frame;
-			for (uint32_t i = 0; i < _frames; ++i)
+			// One wait for many frames: a wait per frame woke this thread for every frame the DSP wrote. At most half
+			// of the ring at once, the DSP must find room for the frames after them
+			constexpr uint32_t maxChunk = static_cast<uint32_t>(decltype(m_audioOutputs)::capacity() / 2);
+
+			for (uint32_t i = 0; i < _frames;)
 			{
-				m_audioOutputs.waitNotEmpty();
-				m_audioOutputs.pop_front([&](const auto& _queued)
+				const auto count = std::min(_frames - i, maxChunk);
+				m_audioOutputs.pop_front(count, [&](const size_t _j, TxFrame& _frame)
 				{
-					_queued.load(frame);
-					_readOutputCbk(i, frame);
+					_readOutputCbk(i + static_cast<uint32_t>(_j), _frame);
 				});
+				i += count;
 			}
 		}
 
@@ -305,25 +277,18 @@ namespace dsp56k
 		const auto& getAudioInputs() const { return m_audioInputs; }
 		const auto& getAudioOutputs() const { return m_audioOutputs; }
 
-		void discardAudioOutput()
-		{
-			m_audioOutputs.pop_front([](const auto&) {});
-		}
+		auto& getAudioInputs() { return m_audioInputs; }
+		auto& getAudioOutputs() { return m_audioOutputs; }
 
 	public:
-#ifdef DSP56K_AUDIO_RING_FRAMES
-		static constexpr uint32_t RingBufferSize = DSP56K_AUDIO_RING_FRAMES;
-#else
-		static constexpr uint32_t RingBufferSize = 4096;
-#endif
+		static constexpr uint32_t RingBufferSize = 8192 * 4;
 
 	protected:
 		void readRXimpl(RxFrame& _values);
 		void writeTXimpl(const TxFrame& _values);
 
-		AudioCallback m_callback;
-
-		size_t m_callbackSamples = 0;
+		std::atomic<const AudioCallback*> m_callback;
+		std::vector<std::unique_ptr<AudioCallback>> m_callbacks;	// owns every callback ever set, see setCallback
 
 		static void incFrameSync(uint32_t& _frameSync)
 		{
@@ -337,9 +302,27 @@ namespace dsp56k
 			FrameSyncChannelRight = 0
 		};
 
-		std::atomic<bool> m_terminated{false};
-		RingBuffer<QueuedFrame<RxFrame>, RingBufferSize, true, false> m_audioInputs;
-		RingBuffer<QueuedFrame<TxFrame>, RingBufferSize, true, false> m_audioOutputs;
+		bool m_useRingBuffers;
+
+		RingBuffer<RxFrame, RingBufferSize, true, false> m_audioInputs;
+		RingBuffer<TxFrame, RingBufferSize, true, false> m_audioOutputs;
 		size_t m_latency = 0;
+
+		std::atomic<bool> m_terminated{false};
+
+		template<typename T> static void publish(std::atomic<const T*>& _current, std::vector<std::unique_ptr<T>>& _owned, T&& _callback)
+		{
+			auto cb = std::make_unique<T>(std::move(_callback));
+			auto* const c = cb.get();
+			_owned.emplace_back(std::move(cb));
+			_current.store(c, std::memory_order_release);
+		}
+
+		std::atomic<const ReadRxCallback*> m_readRxCallback{nullptr};
+		std::atomic<const WriteTxCallback*> m_writeTxCallback{nullptr};
+		std::vector<std::unique_ptr<ReadRxCallback>> m_readRxCallbacks;
+		std::vector<std::unique_ptr<WriteTxCallback>> m_writeTxCallbacks;
+		uint64_t m_readFrameIndex = 0;
+		uint64_t m_writeFrameIndex = 0;
 	};
 }

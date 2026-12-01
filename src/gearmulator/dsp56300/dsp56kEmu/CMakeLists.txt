@@ -6,14 +6,12 @@ add_library(dsp56kEmu)
 set(SOURCES
 aar.h
 agu.cpp agu.h
+assembler.cpp assembler.h
+assemblertest.cpp assemblertest.h
 audio.cpp audio.h
-bitfield.h
-buildconfig.h
-conditionvariable.cpp conditionvariable.h
 debuggerinterface.cpp debuggerinterface.h
 disasm.cpp disasm.h
 dma.cpp dma.h
-dspassert.cpp dspassert.h
 dspconfig.h
 dsplistener.h
 dspregs.h
@@ -23,15 +21,16 @@ dsp_jumptable.inl
 dsp_ops.inl dsp_ops_helper.inl 
 dsp_ops_alu.inl dsp_ops_bra.inl dsp_ops_jmp.inl dsp_ops_move.inl
 dspthread.cpp dspthread.h
+dspBootCode.cpp dspBootCode.h
 error.cpp error.h
 esai.cpp esai.h
 esaiclock.cpp esaiclock.h
 essi.cpp essi.h
 esxi.cpp esxi.h
-fastmath.h
 gpio.cpp gpio.h
 hdi08.cpp hdi08.h
 hdi08queue.cpp hdi08queue.h
+haltDSP.cpp haltDSP.h
 hi08.h
 instructioncache.cpp instructioncache.h
 interpreterunittests.cpp interpreterunittests.h
@@ -46,16 +45,14 @@ opcodefields.h
 opcodeinfo.h
 opcodetypes.h
 peripherals.cpp peripherals.h
+dax.cpp dax.h
+shi.cpp shi.h
+externalbusdevice.h
 registers.cpp registers.h
-ringbuffer.h
-semaphore.h
-staticArray.h
 timers.cpp timers.h
-trigger.cpp trigger.h
 types.cpp types.h
 unittests.cpp unittests.h
 utils.cpp utils.h
-win8sync.cpp win8sync.h
 )
 
 set(SOURCES_JIT
@@ -80,6 +77,7 @@ jitmem.cpp jitmem.h
 jitops.cpp jitops.h jitops_agu.cpp jitops_alu.cpp jitops_ccr.cpp jitops_decode.cpp jitops_helper.cpp jitops_jmp.cpp jitops_mem.cpp jitops_move.cpp
 jitops_alu.inl jitops_helper.inl jitops_jmp.inl jitops_mem.inl jitops_move.inl
 jitoptimizer.cpp jitoptimizer.h
+jitoptimizertests.cpp jitoptimizertests.h
 jitprofilingsupport.cpp jitprofilingsupport.h
 jitregtracker.cpp jitregtracker.h
 jitregtypes.h
@@ -116,9 +114,7 @@ endif()
 if(MSVC)
 	SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /constexpr:steps10000000")
 elseif(UNIX AND NOT APPLE)
-	if(NOT ANDROID AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-		SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fconstexpr-steps=10000000")
-	elseif(NOT ANDROID AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+	if(NOT ANDROID)
 		SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fconstexpr-loop-limit=10000000")
 	endif()
 endif()
@@ -136,6 +132,10 @@ if(DSP56300_DEBUGGER)
 	target_compile_definitions(dsp56kEmu PUBLIC DSP56300_DEBUGGER=1)
 else()
 	target_compile_definitions(dsp56kEmu PUBLIC DSP56300_DEBUGGER=0)
+endif()
+
+if(DSP56K_FORCE_INTERPRETER)
+	target_compile_definitions(dsp56kEmu PUBLIC DSP56K_FORCE_INTERPRETER=1)
 endif()
 
 # This should use ${PROJECT_SOURCE_DIR}/source if the top level of the repo

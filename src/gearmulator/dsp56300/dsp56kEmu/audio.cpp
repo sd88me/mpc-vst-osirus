@@ -2,41 +2,64 @@
 
 namespace dsp56k
 {
+	Audio::Audio(const bool _useRingBuffers/* = true*/)
+		: m_callback(nullptr)
+		, m_useRingBuffers(_useRingBuffers)
+	{
+		setCallback({});
+
+		if(_useRingBuffers)
+		{
+			setReadRxCallback([this](uint64_t& _frameIndex, RxFrame& _values)
+			{
+				m_audioInputs.waitNotEmpty();
+				_values = m_audioInputs.pop_front();
+				++_frameIndex;
+			});
+
+			setWriteTxCallback([this](uint64_t& _frameIndex, const TxFrame& _values)
+			{
+				m_audioOutputs.waitNotFull();
+				m_audioOutputs.push_back(_values);
+				++_frameIndex;
+				(*m_callback.load(std::memory_order_acquire))(this);
+			});
+		}
+	}
+
 	void Audio::terminate()
 	{
-		if(m_terminated.exchange(true))
-			return;
-		while(true)
+		m_terminated.store(true, std::memory_order_release);
+
+		setCallback([](Audio*) {});
+
+		if (m_useRingBuffers)
 		{
-			if(!m_audioOutputs.empty())
-				discardAudioOutput();
-			else if(!m_audioInputs.full())
-				writeEmptyAudioIn(1);
-			else
-				break;
+			while(true)
+			{
+				if(m_audioOutputs.size() > (m_audioOutputs.capacity()>>1))
+					m_audioOutputs.pop_front();
+				else if(m_audioInputs.size() < (m_audioInputs.capacity()>>1))
+					m_audioInputs.push_back({});
+				else
+					break;
+			}
 		}
 	}
 
 	void Audio::readRXimpl(RxFrame& _values)
 	{
-		if(m_terminated.load(std::memory_order_relaxed))
-		{
-			_values.clear();
+		if (m_terminated.load(std::memory_order_acquire))
 			return;
-		}
-		m_audioInputs.waitNotEmpty();
-		m_audioInputs.pop_front([&](const auto& _queued) { _queued.load(_values); });
+		if (const auto* cb = m_readRxCallback.load(std::memory_order_acquire); cb && *cb)
+			(*cb)(m_readFrameIndex, _values);
 	}
 
 	void Audio::writeTXimpl(const TxFrame& _values)
 	{
-		if(m_terminated.load(std::memory_order_relaxed))
+		if (m_terminated.load(std::memory_order_acquire))
 			return;
-		m_audioOutputs.waitNotFull();
-		m_audioOutputs.emplace_back([&](auto& _queued) { _queued.store(_values); });
-
-		if (!m_terminated.load(std::memory_order_relaxed) &&
-			(!m_callbackSamples || m_audioOutputs.size() >= (m_callbackSamples << 1)))
-			m_callback(this);
+		if (const auto* cb = m_writeTxCallback.load(std::memory_order_acquire); cb && *cb)
+			(*cb)(m_writeFrameIndex, _values);
 	}
 }

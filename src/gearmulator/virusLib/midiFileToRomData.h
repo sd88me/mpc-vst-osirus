@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "synthLib/midiTypes.h"
@@ -19,7 +18,9 @@ namespace virusLib
 		}
 
 		bool load(const std::string& _filename);
+#if SYNTHLIB_HAS_PMR
 		bool load(const std::vector<uint8_t>& _fileData, bool _isMidiFileData = false);
+#endif
 		bool load(const synthLib::SysexBuffer& _sysexData, bool _isMidiFileData = false);
 
 		bool add(const std::vector<Packet>& _packets);
@@ -28,8 +29,7 @@ namespace virusLib
 		bool isValid() const { return m_valid; }
 		bool isComplete() const { return isValid() && m_complete; }
 
-		const std::vector<uint8_t>& getData() const & { return m_data; }
-		std::vector<uint8_t> getData() && { return std::move(m_data); }
+		const std::vector<uint8_t>& getData() const { return m_data; }
 
 		size_t getPacketCount() const { return m_packets.size(); }
 
