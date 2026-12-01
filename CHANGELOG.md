@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Emulation engine
+
+- Update the Virus engine to Gearmulator 2.2.28 with the bundled MPC Plugin SDK 1.1. Port the MPC audio queues, DSP memory handling, ARM64 division path and sample-timed MIDI bridge to the new engine.
+
 ### Transport and audio bounce
 
 - Follow the MPC's tempo and song position for clock-synced patches. Handle playback, stop, loops, seeks and tempo changes, and use incoming MIDI clock when host timing is unavailable.

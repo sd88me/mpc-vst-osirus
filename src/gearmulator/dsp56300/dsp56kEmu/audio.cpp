@@ -29,7 +29,8 @@ namespace dsp56k
 
 	void Audio::terminate()
 	{
-		m_terminated.store(true, std::memory_order_release);
+		if(m_terminated.exchange(true, std::memory_order_acq_rel))
+			return;
 
 		setCallback([](Audio*) {});
 

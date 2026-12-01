@@ -123,7 +123,6 @@ namespace dsp56k
 	Jit::Jit(DSP& _dsp) : m_dsp(_dsp), m_trampoline(_dsp), m_rt(new JitRuntime())
 	{
 		m_emitters.reserve(16);
-		m_blockRuntimeDatas.reserve(0x10000);
 
 #if WAIT_FOR_PROFILER
 		// Wait for VTune profiler, somehow it does not immediately say that it is present

@@ -81,7 +81,10 @@ namespace dsp56k
 			const auto backingBytes = (m_numBlocks + 1) * blockBytes;
 
 			if (!m_mmu.createBackingStore(backingBytes))
+			{
+				m_mmu.releaseAll();
 				return initFallback();
+			}
 
 			// The default block is at the end of the backing store
 			m_defaultBlockOffset = m_numBlocks * blockBytes;

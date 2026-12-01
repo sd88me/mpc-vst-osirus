@@ -33,7 +33,7 @@ namespace dsp56k
 		{
 			for (size_t i = 0; i < _count; ++i)
 				new (&_ptr[i]) JitCacheEntry();
-		});
+		}, 1024);
 
 		if(_usedFuncSize)
 			ensureFuncSize(_usedFuncSize);

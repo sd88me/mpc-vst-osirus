@@ -46,11 +46,14 @@ namespace virusLib
 		// TI family, call once the OS runs: send every event with the sample at which the OS is to play it
 		bool enableTimestamps();
 
-	private:
 		// _lead: the event sounds that many samples after now, see synthLib::SMidiEvent::lead. _sysex instead of the bytes
-		void sendMidiToDSP(uint8_t _a, uint8_t _b, uint8_t _c, uint16_t _lead, const synthLib::SysexBuffer* _sysex = nullptr);
+		// Call from the DSP audio callback when supplying an event at its target frame.
+		void sendMidiToDSP(uint8_t _a, uint8_t _b, uint8_t _c, uint16_t _lead = 0, const synthLib::SysexBuffer* _sysex = nullptr);
+
+	private:
 		void updateDspTime();
 
+	private:
 		Hdi08Queue& m_output;
 		dsp56k::Audio& m_esai;
 		dsp56k::Memory& m_memory;

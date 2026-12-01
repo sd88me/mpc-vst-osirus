@@ -207,6 +207,11 @@ namespace dsp56k
 
 		ASMJIT_FORCE_INLINE void execInterpreter() noexcept
 		{
+			if constexpr(g_useJIT)
+			{
+				if(m_opcodeCache.empty())
+					clearOpcodeCache();
+			}
 			m_interruptFunc(this);
 
 #if DSP56300_DEBUGGER

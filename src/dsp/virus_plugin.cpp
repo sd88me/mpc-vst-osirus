@@ -55,7 +55,7 @@
 #include "virusLib/deviceModel.h"
 #include "synthLib/midiToSysex.h"
 #include "dsp56kEmu/audio.h"
-#include "dsp56kEmu/semaphore.h"
+#include "dsp56kBase/semaphore.h"
 #include "synthLib/audioTypes.h"
 #include "synthLib/midiTypes.h"
 #include "mpc_midi_clock.h"
@@ -1747,7 +1747,6 @@ static void child_main_impl(virus_shm_t *shm) {
             shm->requestShutdown();
             primary->stopDSPThread();
             if (secondary) secondary->stopDSPThread();
-            primary->getAudio().setCallback(nullptr, 0);
         }
     };
     const DspShutdown shutdown{shm, dsp1, dsp2};
@@ -1782,7 +1781,7 @@ static void child_main_impl(virus_shm_t *shm) {
             notify_timeout = EMU_CHUNK - 4;
             audio_sem.notify();
         }
-    }, 0);
+    });
 
     /* 5. Boot DSPs */
     snprintf((char*)shm->loading_status, sizeof(shm->loading_status), "Booting DSP...");

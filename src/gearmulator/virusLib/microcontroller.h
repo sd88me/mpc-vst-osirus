@@ -35,8 +35,11 @@ public:
 	bool writeMulti(BankNumber _bank, uint8_t _program, const TPreset& _data);
 	bool requestMulti(BankNumber _bank, uint8_t _program, TPreset& _data);
 	bool requestSingle(BankNumber _bank, uint8_t _program, TPreset& _data);
+	// Copy the cached single edit buffer without consuming data from the DSP TX parser.
+	bool peekSingleEditBuffer(TPreset& _data) const;
 
 	void sendInitControlCommands(uint8_t _masterVolume = 0xff);
+	void sendControlCommand(ControlCommand command, uint8_t value);
 
 	void createDefaultState();
 	void process();
@@ -86,7 +89,6 @@ private:
 	uint8_t firmwareArpMode(Page _page, uint8_t _param, uint8_t _value) const;
 	bool send(Page page, uint8_t part, uint8_t param, uint8_t value);
 	bool sendParameterChange(Page _page, uint8_t _part, uint8_t _param, uint8_t _value);
-	void sendControlCommand(ControlCommand command, uint8_t value);
 	bool sendPreset(uint8_t program, const TPreset& _data, bool isMulti = false);
 	void writeHostBitsWithWait(uint8_t flag0, uint8_t flag1);
 	std::vector<dsp56k::TWord> presetToDSPWords(const TPreset& _preset, bool _isMulti) const;
@@ -122,7 +124,13 @@ private:
 	TPreset m_multiEditBuffer;
 
 	std::array<uint32_t, 256> m_globalSettings;
-	std::vector<std::vector<TPreset>> m_singles;
+	struct SingleBank
+	{
+		uint32_t romIndex;
+		uint32_t presetCount = 0;
+		std::vector<TPreset> writablePresets;
+	};
+	std::vector<SingleBank> m_singleBanks;
 
 	// Multi mode
 	std::array<TPreset,16> m_singleEditBuffers{};
