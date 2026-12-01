@@ -10,13 +10,14 @@ k + 1 = the k-th popup of params.lock, the front end's order). Widgets marked wh
     python3 tools/make_tui.py --preview    # also docs/skin-preview/<tab>.png, composed offline (Titillium at the MPC's text scale)"""
 import hashlib, json, os, re, shutil, sys
 from PIL import Image, ImageDraw, ImageFont
+from make_lite_skin import menu_regions, page_regions
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.environ.get("OSIRUS_SKIN_OUT", os.path.join(ROOT, "skins"))
 PREVIEW = os.path.join(ROOT, "docs", "skin-preview")
 VST_IMG = os.path.join(ROOT, "vst", "images")
 FONT = os.path.join(ROOT, "vst", "fonts", "BebasNeue-Regular.ttf")    # the Galaxpel captions (OFL)
-TIT = os.path.join(ROOT, "tools", "fonts", "TitilliumWeb-SemiBold.ttf")   # the preview only: the MPC draws live text in Titillium Web
+TIT = os.path.join(ROOT, "tools", "fonts", "TitilliumWeb-SemiBold.ttf")   # for fitting labels and previewing MPC text
 LOCK = [l.strip() for l in open(os.path.join(ROOT, "params.lock")) if l.strip()]
 PARAMS = {p["key"]: p for p in json.load(open(os.path.join(ROOT, "vst", "params.json")))["params"]}
 POPUPS = [k[:-len("__open")] for k in LOCK if k.endswith("__open")]
@@ -69,7 +70,7 @@ def dump(v, ind=0):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
         return repr(v) if isinstance(v, float) else str(v)
-    return '"%s"' % str(v).replace("\\", "\\\\").replace('"', '\\"')
+    return json.dumps(str(v))
 
 
 # ---- TUI building blocks --------------------------------------------------------------------------------------------------
@@ -88,6 +89,10 @@ def entry(name, typ, data, b, remap=None, focus="No", ind=None, visible=None):
     if visible:
         e["bounds"]["whenVisible"] = visible
     return e
+
+
+def image(name, b, file="", colour="0"):
+    return entry(name, "Image", {"version": 2, "imageType": "Regular", "colour": colour, "image": file}, b)
 
 
 def bg(colour="0", image=""):
@@ -120,9 +125,9 @@ def label(b, key, h=20, colour=None, just="horizontallyCentred verticallyCentred
 KNOB, KW = 70, 96
 VALUE_TOP, VALUE_HEIGHT = 90, 28
 KH = VALUE_TOP + VALUE_HEIGHT  # Fits the 118 px row pitch on LFO 1+2 while keeping the label centred.
-KNOB_FRAMES = int(os.environ.get("OSIRUS_KNOB_FRAMES", "101"))
-if KNOB_FRAMES not in (17, 32, 101):
-    raise ValueError("OSIRUS_KNOB_FRAMES must be 17, 32 or 101")
+KNOB_FRAMES = int(os.environ.get("OSIRUS_KNOB_FRAMES", "49"))
+if KNOB_FRAMES not in (17, 32, 49, 101):
+    raise ValueError("OSIRUS_KNOB_FRAMES must be 17, 32, 49 or 101")
 KNOB_FILMSTRIP = f"knob_galaxpel{KNOB}_{KNOB_FRAMES}.png"
 FOCUS = {"version": 1, "backgroundColour": "00000000", "outlineColour": hexc(ACCENT), "backgroundInset": 4.0, "outlineThickness": 2.0}
 FIELDS = set()                                         # (w, h) of every stepper name field (an invisible value slider over it)
@@ -175,9 +180,9 @@ def save(im, name):
     return name
 
 
-def save_menu_image(im):
+def save_shared_image(im):
     digest = hashlib.sha256(im.tobytes()).hexdigest()
-    name = f"list_{im.width}x{im.height}_{digest}.png"
+    name = f"shared_{im.mode}_{im.width}x{im.height}_{digest}.png"
     if not os.path.exists(os.path.join(OUT, name)):
         save(im, name)
     return name
@@ -236,20 +241,47 @@ def arrow_image(w, h, direction, lit):
     return im
 
 
-def list_key(w, h, caption, lit):
-    """Draw the option and its caption together for the button's entire touch area."""
+LIST_KEY_INSET = 5
+
+
+def list_key(w, h, lit):
+    """Share the button by size, with a window for the label underneath."""
     im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
     d.rounded_rectangle((0, 0, w - 1, h - 1), 4, fill=ACCENT if lit else BOX,
                         outline=ACCENT_HI if lit else BEZEL, width=1)
-    f = F(20)
-    while f.getlength(caption) > w - 10 and f.size > 12:
-        f = F(f.size - 1)
-    d.text((w // 2, h // 2 + 1), caption, font=f, fill=DARK_TEXT if lit else INK, anchor="mm")
-    return save_menu_image(im)
+    inset = LIST_KEY_INSET
+    # Keep a nonzero alpha across the window, as on Vavra's full-size touch target.
+    d.rectangle((inset, inset, w - inset - 1, h - inset - 1), fill=BOX + (1,))
+    return save_shared_image(im)
 
 
 CLEAR = "clear.png"
+
+
+def backdrop_layers(art, regions):
+    children = []
+    for (left, top, right, bottom), colour in regions:
+        rect = f"{left} {top} {right - left} {bottom - top}"
+        if colour is None:
+            children.append(image("art", rect, save_shared_image(art.crop((left, top, right, bottom)))))
+        else:
+            children.append(image("fill", rect, colour=hexc(colour[:3], colour[3])))
+    return children
+
+
+def page_backdrop(art, name, definitions):
+    width, height = art.size
+    full_bounds = f"0 0 {width} {height}"
+    regions = list(page_regions(art.convert("RGBA")))
+    bitmap_area = sum((right - left) * (bottom - top)
+                      for (left, top, right, bottom), colour in regions if colour is None)
+    if bitmap_area >= width * height * 0.9:
+        return image("bg", full_bounds, save_shared_image(art))
+
+    key = f"galaxpel backdrop {name}"
+    definitions.append({"key": key, "value": component(backdrop_layers(art, regions), ignore=True)})
+    return entry("bg", key, {"version": 1, "handleName": "Invalid"}, full_bounds)
 
 
 # ---- pages --------------------------------------------------------------------------------------------------------------------
@@ -258,8 +290,8 @@ class Page:
         self.name, self.fn, self.sub = name, fn, sub
         self.kids, self.groups, self.qrows = [], [], []
 
-    def tab(self, bgfile):
-        kids = [entry("bg", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": bgfile}, "0 0 1280 628")] + self.kids
+    def tab(self, backdrop):
+        kids = [backdrop] + self.kids
         return {"version": 1, "tabName": self.name, "fnKeyIndex": self.fn, "fnKeySubIndex": self.sub,
                 "componentDefinition": component(kids, background=bg(hexc(PANEL))), "qlinkBoundsData": self.groups}
 
@@ -337,12 +369,21 @@ def pick_panel(key, opts, cx, cy, ind=None, qlink_frames=()):
         d = ImageDraw.Draw(im)
         d.rounded_rectangle((0, 0, pw - 1, ph - 1), 8, fill=(34, 39, 51), outline=ACCENT, width=2)
         d.text((16, hdr // 2 + 1), "SELECT", font=F(26), fill=ACCENT, anchor="lm")
-        kids = [entry("panel", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": save_menu_image(im)}, "0 0 %d %d" % (pw, ph))]
+        kids = backdrop_layers(im, menu_regions(im))
+        on, off = list_key(cw, ch, True), list_key(cw, ch, False)
+        inset = LIST_KEY_INSET
+        text_width, text_height = cw - 2 * inset, ch - 2 * inset
         for i, caption in enumerate(opts):
             r, c = i % rows, i // rows
             x, y = 8 + gap + c * (cw + gap), hdr + r * (ch + gap)
-            on = list_key(cw, ch, caption, True)
-            off = list_key(cw, ch, caption, False)
+            text_bounds = f"{x + inset} {y + inset} {text_width} {text_height}"
+            kids.append(image("option fill", text_bounds, colour=hexc(BOX)))
+            size = 22
+            while F(int(size * TUI_PX * 1.25), TIT).getlength(caption) > text_width - 4 and size > 12:
+                size -= 1
+            kids.append(entry("option label", "Label", {"version": 1, "textStyle": text_style(size, hexc(INK)),
+                              "type": "Text", "handleName": "Data", "text": caption}, text_bounds))
+            # Paint the Button last so it receives taps across the whole option.
             kids.append(entry("opt %d" % i, "Button", {"version": 2, "onImage": on, "offImage": off, "buttonId": i,
                                                         "numButtonsInGroup": len(opts), "handleName": "Data",
                                                         "gestureBehaviour": GESTURE},
@@ -685,7 +726,7 @@ def visible(e, open_list, keyboard, bc):
 def preview(pages, arts, defs, open_list=None, suffix="", keyboard=False, bc=True):
     os.makedirs(PREVIEW, exist_ok=True)
     for p in pages:
-        im = Image.open(os.path.join(OUT, arts[p.name])).convert("RGBA")
+        im = Image.new("RGBA", (1280, 628), PANEL + (255,))
         d = ImageDraw.Draw(im)
         def draw(e, ox=0, oy=0):
             if not visible(e, open_list, keyboard, bc):
@@ -694,7 +735,14 @@ def preview(pages, arts, defs, open_list=None, suffix="", keyboard=False, bc=Tru
             x, y, w, h = [int(float(v)) for v in e["bounds"]["bounds"].split()]
             x, y = x + ox, y + oy
             if cd["type"] == "Image":
-                im.alpha_composite(Image.open(os.path.join(OUT, cd["data"]["image"])).convert("RGBA"), (x, y))
+                file = cd["data"]["image"]
+                if file:
+                    with Image.open(os.path.join(OUT, file)) as asset:
+                        im.alpha_composite(asset.convert("RGBA"), (x, y))
+                else:
+                    argb = cd["data"]["colour"]
+                    rgba = tuple(bytes.fromhex(argb[2:] + argb[:2]))
+                    im.alpha_composite(Image.new("RGBA", (w, h), rgba), (x, y))
             elif cd["type"] == "Knob" and cd["data"].get("knobType") == "FilmStrip":
                 with Image.open(os.path.join(OUT, cd["data"]["filmStrip"])) as strip:
                     frame = round(0.6 * (cd["data"]["numFrames"] - 1))
@@ -707,7 +755,7 @@ def preview(pages, arts, defs, open_list=None, suffix="", keyboard=False, bc=Tru
                 cen = "horizontallyCentred" in ts["justification"]
                 col = tuple(int(ts["colour"][i:i + 2], 16) for i in (2, 4, 6))
                 f = F(int(ts["font"]["height"] * TUI_PX * 1.25), TIT)
-                s = sample_text(key)
+                s = cd["data"]["text"] if cd["data"]["type"] == "Text" else sample_text(key)
                 if f.getlength(s) > w:                     # the MPC cuts a label at its bounds with an ellipsis
                     while s and f.getlength(s + "...") > w:
                         s = s[:-1]
@@ -728,6 +776,7 @@ def preview(pages, arts, defs, open_list=None, suffix="", keyboard=False, bc=Tru
                     if sub["componentData"]["type"] != "Focus":
                         draw(sub, x, y)
         cur_key = [""]
+        draw(arts[p.name])
         for e in p.kids:
             draw(e)
         for g in p.groups:
@@ -746,14 +795,15 @@ def main():
     save(pill_image(True), "pill_on.png")
     save(pill_image(False), "pill_off.png")
     spec, order = parse_layout()
-    pages, arts = [], {}
+    pages, arts, art_defs = [], {}, []
     for fn, name in enumerate(order):
         ps, art = layout_tab(name, fn, spec[name])
-        arts[name] = save(art, "bg_%s.png" % re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_"))
+        arts[name] = page_backdrop(art, name, art_defs)
         pages += ps
     tabs = [p.tab(arts[p.name]) for p in pages]
     repl = [{"key": P(k), "value": PARAMS[k]["options"]} for k in POPUPS] + [{"key": P("rom_bc"), "value": PARAMS["rom_bc"]["options"]}]
     defs = definitions()
+    defs.extend(art_defs)
     defs += [{"key": k, "value": v} for k, v in OVERLAY_DEFS.items()]
     tui = {"pageData": {"version": 1, "componentDefinitions": {"version": 2, "importFiles": [], "localComponentDefinitions": defs},
                         "replacementStrings": repl, "info": {"version": 1, "type": "CompleteDescription"}, "tabs": tabs}}

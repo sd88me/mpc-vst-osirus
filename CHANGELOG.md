@@ -25,7 +25,8 @@
 
 ### Galaxpel skin
 
-- Restore full page backgrounds, on-button menu labels and the original 101-frame knob animation. Keep 17- and 32-frame build options for comparison.
+- Use 49 frames for the Galaxpel knob animation. Keep the 17-, 32- and 101-frame build options for comparison.
+- Share menu button images by size and display option labels separately. Draw large solid regions of pages and menu panels with native fills while preserving the original artwork pixels. Dense pages use a single background image.
 - Adjust knob-value spacing and keep pop-ups and the favourites keyboard in the foreground. Reposition both oscillator Wave menus, MOD Source 4 and Chorus LFO Shape so their borders and Q-Link highlights remain visible.
 
 ### Fixes

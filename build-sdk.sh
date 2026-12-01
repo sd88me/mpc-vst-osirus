@@ -69,7 +69,7 @@ if [ -f "$SDK/LICENSE" ]; then cp "$SDK/LICENSE" "$FOLDER/MPC-Plugin-SDK-LICENSE
 if [ "${1:-}" = beta ]; then
   [ -d "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" ] && roms_to "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" "$FOLDER/VST/osirus/roms"
 fi
-# Package the native Galaxpel skin with complete backdrops.
+# Package the native Galaxpel skin.
 if [ -f tools/make_tui.py ]; then
   python3 tools/make_custom.py --art-only
   OSIRUS_SKIN_OUT="$FOLDER/Plugin Skins" python3 tools/make_tui.py
