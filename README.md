@@ -151,7 +151,7 @@ Set `MPC_VST` to that checkout for both the build and packaging commands. [mpc-v
 
 The build and host tests use the bundled MPC Plugin SDK 1.1. Set `MPC_SDK=/path/to/mpc-plugin-builder-sdk` to use another SDK checkout. [Bundled SDK version](vendor/mpc-plugin-builder-sdk/VERSION)
 
-The MPC build uses **1,024 frames per DSP audio ring** and the original **101 images per knob animation**. Set `OSIRUS_AUDIO_RING_FRAMES=4096` to compare the previous ring capacity. Set `OSIRUS_KNOB_FRAMES` to `17`, `32` or `49` to try a smaller filmstrip.
+The MPC build uses **1,024 frames per DSP audio ring** and the original **101 images per knob animation**. Set `OSIRUS_AUDIO_RING_FRAMES=4096` to compare the previous ring capacity.
 
 `osirus_engine_test <dir> [seconds] [--single-rom]` reads a ROM from `<dir>/roms/` and exercises sound, preset selection and saved state. `osirus_midi_clock_test` tests transport and offline MIDI scheduling without a ROM.
 

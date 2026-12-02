@@ -125,9 +125,7 @@ def label(b, key, h=20, colour=None, just="horizontallyCentred verticallyCentred
 KNOB, KW = 70, 96
 VALUE_TOP, VALUE_HEIGHT = 90, 28
 KH = VALUE_TOP + VALUE_HEIGHT  # Fits the 118 px row pitch on LFO 1+2 while keeping the label centred.
-KNOB_FRAMES = int(os.environ.get("OSIRUS_KNOB_FRAMES", "101"))
-if KNOB_FRAMES not in (17, 32, 49, 101):
-    raise ValueError("OSIRUS_KNOB_FRAMES must be 17, 32, 49 or 101")
+KNOB_FRAMES = 101
 KNOB_FILMSTRIP = f"knob_galaxpel{KNOB}_{KNOB_FRAMES}.png"
 FOCUS = {"version": 1, "backgroundColour": "00000000", "outlineColour": hexc(ACCENT), "backgroundInset": 4.0, "outlineThickness": 2.0}
 FIELDS = set()                                         # (w, h) of every stepper name field (an invisible value slider over it)
