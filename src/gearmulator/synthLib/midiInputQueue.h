@@ -18,7 +18,8 @@ namespace synthLib
 	class MidiInputQueue
 	{
 	public:
-		static constexpr size_t RingSize = 16384;
+		// The MPC bridge feeds small batches. Keep larger bursts in the ordered overflow.
+		static constexpr size_t RingSize = 1024;
 
 		// audio thread
 		void push_back(const SMidiEvent& _ev)

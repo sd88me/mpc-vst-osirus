@@ -32,6 +32,7 @@ extern "C" void os_dbg_engine_set(AEffect*, const char*, const char*);
 static std::atomic<int> g_automate[kNumParams];
 static std::atomic<int> g_updateDisplay{0};
 static int g_fail = 0;
+static double g_blockPace = 1.0;
 
 static double g_bpm = 0, g_samples = 0, g_rate = 44100;   // fake transport, playing when g_bpm > 0
 static VstIntPtr g_process_level = 2;     // realtime unless the host is rendering offline
@@ -97,7 +98,9 @@ static void run(AEffect* e, int blocks, const std::vector<std::vector<uint8_t>>&
             if (onset && *onset == -1 && std::max(std::abs(L[i]), std::abs(R[i])) >= 33.f / 32768.f)
                 *onset = b * frames + i;
         }
-        if (paced) std::this_thread::sleep_for(std::chrono::microseconds(2900 * frames / 128));
+        if (paced)
+            std::this_thread::sleep_for(std::chrono::microseconds(
+                static_cast<long>(2900.0 * frames / 128 * g_blockPace)));
     }
     g_rms = n ? std::sqrt(acc / n) : 0;
 }
@@ -133,6 +136,29 @@ static void checkOfflineRender(AEffect* e, int rate, VstIntPtr level = 4)
     CHECK(rms > 1e-3 && before >= 0 && after == before,
           "offline rendering at %d Hz with host level %ld is audible without underruns (rms %.4f, dropouts %d -> %d)",
           rate, static_cast<long>(level), rms, before, after);
+}
+
+static void checkLiveCallbackBurst(AEffect* e, int rate)
+{
+    run(e, 40, {{0x90, 60, 100}});
+    run(e, 40, {{0x80, 60, 0}});
+    run(e, 40, {{0x90, 64, 100}});
+    const double heldRms = g_rms;
+
+    int before = -1, after = -1;
+    std::sscanf(eng(e, "engine_stats").c_str(), "DROPOUTS %d", &before);
+    double burstRms = 0;
+    // Let the producer refill between bursts, as when a paced host catches up
+    // by delivering five consecutive blocks after an interruption.
+    for (int i = 0; i < 12; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        run(e, 5, {}, 128, false);
+        burstRms = std::max(burstRms, g_rms);
+    }
+    std::sscanf(eng(e, "engine_stats").c_str(), "DROPOUTS %d", &after);
+    CHECK(heldRms > 1e-3 && burstRms > 1e-3 && before >= 0 && after == before,
+          "live callback bursts at %d Hz are audible without underruns (rms %.4f, dropouts %d -> %d)",
+          rate, burstRms, before, after);
 }
 
 static int processEntries(const char* path)
@@ -243,7 +269,7 @@ static void checkBounceTiming(int rate)
     run(e, 40, {{0x90, 48, 100}}, frames, true, &liveOnset);
     run(e, 40, {{0x80, 48, 0}});
     CHECK(liveOnset >= 0 && liveOnset < rate / 20, "live after bounce at %d Hz (%d frames)", rate, liveOnset);
-    CHECK(eng(e, "debug_info").find("reserve=512") != std::string::npos, "live releases still select the 512-frame reserve");
+    CHECK(eng(e, "debug_info").find("reserve=768") != std::string::npos, "live releases preserve the 768-frame reserve after bounce");
     closeEffect(e);
     g_process_level = 2;
 }
@@ -335,6 +361,32 @@ static std::string kbName(AEffect* e) { char b[64] = {}; os_dbg_kb_name(e, b, si
 
 int main(int argc, char** argv)
 {
+    if (const char* pace = std::getenv("OSIRUS_TEST_BLOCK_PACE")) {
+        g_blockPace = std::strtod(pace, nullptr);
+        if (!std::isfinite(g_blockPace) || g_blockPace < 1.0 || g_blockPace > 60.0)
+            return 2;
+    }
+
+    const bool liveBurstOnly = argc > 1 && std::strcmp(argv[1], "--live-burst-only") == 0;
+    if (liveBurstOnly || (argc > 1 && std::strcmp(argv[1], "--explicit-bounce-only") == 0)) {
+        for (const int rate : {44100, 48000}) {
+            AEffect* e = open(liveBurstOnly ? "live callback bursts" : "offline rendering", static_cast<float>(rate));
+            const bool ready = waitReady(e);
+            CHECK(ready, "fixture ready at %d Hz", rate);
+            if (ready && liveBurstOnly) {
+                checkLiveCallbackBurst(e, rate);
+            } else if (ready) {
+                // Compile the fixture's note path before checking the offline
+                // contract under a slow ARM emulator.
+                run(e, 80, {{0x90, 60, 100}});
+                run(e, 80, {{0x80, 60, 0}});
+                checkOfflineRender(e, rate);
+            }
+            closeEffect(e);
+        }
+        return g_fail ? 1 : 0;
+    }
+
     // A live graph restart can have long callbacks with almost no idle gap.
     // Two short catch-up blocks are also possible before pacing recovers.
     MpcBounce live;

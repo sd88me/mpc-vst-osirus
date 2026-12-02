@@ -1,25 +1,41 @@
 // Engine-level test through the same interface the wrapper uses (mpc_engine): boots a ROM from <dir>/roms, plays
 // notes, changes bank and preset, checks the state chunk fits the wrapper's 8192-byte buffer and restores.
-// usage: osirus_engine_test <data dir with roms/> [seconds of audio per phase]
+// usage: osirus_engine_test <data dir with roms/> [seconds of audio per phase | --preset-output-stall]
 extern "C" {
 #include "engine.h"
 }
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 
 static int fails = 0;
+static double blockPace = 1.0;
 #define CHECK(c, ...) do { if (c) printf("ok   " __VA_ARGS__); else { printf("FAIL " __VA_ARGS__); fails++; } printf("\n"); } while (0)
 
 static std::string get(const mpc_engine_t *e, void *i, const char *k) {
     char b[8192] = {0};
     if (e->get_param(i, k, b, sizeof b) <= 0) return "";
     return b;
+}
+
+static int saved_cutoff(const std::string& state)
+{
+    const std::string prefix = "\"single\":\"";
+    const auto single = state.find(prefix);
+    if (single == std::string::npos)
+        return -1;
+    constexpr size_t cutoffOffset = 40 * 2;
+    const auto value = single + prefix.size() + cutoffOffset;
+    if (state.size() < value + 2)
+        return -1;
+    return std::stoi(state.substr(value, 2), nullptr, 16);
 }
 
 static double render_rms(const mpc_engine_t *e, void *i, double secs, double *peak = nullptr)
@@ -32,10 +48,77 @@ static double render_rms(const mpc_engine_t *e, void *i, double secs, double *pe
         e->render(i, buf, 128);
         for (int k = 0; k < 256; k++) { double v = buf[k] / 32768.0; sq += v * v; if (fabs(v) > pk) pk = fabs(v); n++; }
         // pace like a host would, or the emulator thread never gets ahead of the ring
-        std::this_thread::sleep_until(t0 + std::chrono::microseconds((long)((b + 1) * 128 * 1e6 / 44100)));
+        std::this_thread::sleep_until(t0 + std::chrono::microseconds(
+            static_cast<long>((b + 1) * 128 * 1e6 / 44100 * blockPace)));
     }
     if (peak) *peak = pk;
     return sqrt(sq / n);
+}
+
+static int check_preset_output_stall(const mpc_engine_t& engine, const char* data)
+{
+    using Instance = std::unique_ptr<void, void (*)(void*)>;
+    std::array<Instance, 2> instances{{{engine.create(data), engine.destroy}, {engine.create(data), engine.destroy}}};
+    for (const auto& instance : instances) {
+        if (!instance) return 1;
+        for (int wait = 0; wait < 600 && get(&engine, instance.get(), "is_loading") == "1"; ++wait)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (std::atoi(get(&engine, instance.get(), "preset_count").c_str()) <= 21) return 1;
+    }
+
+    constexpr uint8_t on[]{0x90, 60, 100}, off[]{0x80, 60, 0};
+    const auto period = std::chrono::microseconds(static_cast<long>(128 * 1e6 / 44100 * blockPace));
+    const auto play = [&](int blocks) {
+        std::array<int, 2> peaks{};
+        for (int block = 0; block < blocks; ++block) {
+            for (size_t i = 0; i < instances.size(); ++i) {
+                int16_t output[256];
+                engine.render(instances[i].get(), output, 128);
+                if (block >= blocks - 12) {
+                    for (int sample : output)
+                        peaks[i] = std::max(peaks[i], std::abs(sample));
+                }
+            }
+            std::this_thread::sleep_for(period);
+        }
+        return peaks;
+    };
+    const auto underruns = [&](const Instance& instance) {
+        int count = -1;
+        std::sscanf(get(&engine, instance.get(), "debug_info").c_str(), "buf=%*d min=%*d ur=%d", &count);
+        return count;
+    };
+
+    constexpr std::array presets{"7", "14", "21"};
+    const auto select = [&](const char* preset) {
+        for (const auto& instance : instances) {
+            engine.midi(instance.get(), off, sizeof off);
+            engine.set_param(instance.get(), "preset", preset);
+            engine.midi(instance.get(), on, sizeof on);
+        }
+    };
+    // Warm up the same firmware paths with an available console before
+    // measuring the effect of contention separately from first-use JIT work.
+    for (const char* preset : presets) {
+        select(preset);
+        play(64);
+    }
+    for (const char* preset : presets) {
+        const std::array<int, 2> before{underruns(instances[0]), underruns(instances[1])};
+        // The audio workers cannot write to the console until the host releases this lock.
+        flockfile(stdout);
+        select(preset);
+        const auto peaks = play(48);
+        funlockfile(stdout);
+        for (size_t i = 0; i < instances.size(); ++i) {
+            const auto after = underruns(instances[i]);
+            CHECK(before[i] >= 0 && after == before[i] && peaks[i] > 128,
+                  "preset %s instance %zu with stdout locked: peak %d, underruns %d -> %d",
+                  preset, i + 1, peaks[i], before[i], after);
+        }
+        play(40);
+    }
+    return fails ? 1 : 0;
 }
 
 int main(int argc, char **argv)
@@ -43,8 +126,16 @@ int main(int argc, char **argv)
     if (argc < 2) { fprintf(stderr, "usage: %s <data dir> [seconds] [--single-rom]\n", argv[0]); return 2; }
     const double secs = argc > 2 ? atof(argv[2]) : 1.5;
     const bool singleRom = argc > 3 && strcmp(argv[3], "--single-rom") == 0;
+    if (const char* pace = std::getenv("OSIRUS_TEST_BLOCK_PACE")) {
+        blockPace = std::strtod(pace, nullptr);
+        if (!std::isfinite(blockPace) || blockPace < 1.0 || blockPace > 60.0)
+            return 2;
+    }
     const mpc_engine_t *e = mpc_engine();
     CHECK(e != nullptr, "mpc_engine()");
+    if (!e) return 1;
+    if (argc > 2 && std::strcmp(argv[2], "--preset-output-stall") == 0)
+        return check_preset_output_stall(*e, argv[1]);
     void *i = e->create(argv[1]);
     CHECK(i != nullptr, "create");
 
@@ -57,30 +148,34 @@ int main(int argc, char **argv)
     printf("preset %s \"%s\" bank \"%s\"\n", get(e, i, "preset").c_str(), get(e, i, "preset_name").c_str(), get(e, i, "bank_name").c_str());
 
     // The output queue is full and the host has not called render yet.
+    const auto initialCutoff = std::atoi(get(e, i, "cutoff").c_str());
     const uint8_t expression[]{0xB0, 11, 127};
     for (int event = 0; event < 8; ++event) e->midi(i, expression, sizeof expression);
     e->set_param(i, "preset", "1");
     CHECK(get(e, i, "state").find("\"single\":") != std::string::npos,
           "MIDI burst and preset processed before audio starts");
-    const bool cutoffAlready20 = get(e, i, "cutoff") == "20";
-    e->set_param(i, "cutoff", cutoffAlready20 ? "21" : "20");
-    const std::string prefix = "\"single\":\"";
-    bool savedPausedEdit = false;
-    for (int attempt = 0; !savedPausedEdit && attempt < 40; ++attempt) {
-        const std::string state = get(e, i, "state");
-        const auto single = state.find(prefix);
-        constexpr size_t cutoffOffset = 40 * 2; // Page A cutoff byte in the hex-encoded single.
-        if (single != std::string::npos) {
-            const auto value = single + prefix.size() + cutoffOffset;
-            savedPausedEdit = state.size() >= value + 2 && state.compare(value, 2, cutoffAlready20 ? "15" : "14") == 0;
-        }
-        if (!savedPausedEdit) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const int presetCutoff = std::atoi(get(e, i, "cutoff").c_str());
+    int pausedCutoff = 20;
+    while (pausedCutoff == presetCutoff || pausedCutoff == initialCutoff)
+        ++pausedCutoff;
+    e->set_param(i, "cutoff", std::to_string(pausedCutoff - 1).c_str());
+    e->set_param(i, "cutoff", std::to_string(pausedCutoff).c_str());
+    std::string pausedState;
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        pausedState = get(e, i, "state");
+        if (saved_cutoff(pausedState) == pausedCutoff)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    CHECK(savedPausedEdit, "cutoff edit embedded in the saved patch while audio is paused");
+    CHECK(saved_cutoff(pausedState) == pausedCutoff, "latest cutoff edit embedded in the saved patch while audio is paused");
     e->set_param(i, "preset", "0");
+    CHECK(saved_cutoff(get(e, i, "state")) == initialCutoff,
+          "switching presets while paused discards the previous cutoff edit");
 
     double pk = 0;
     render_rms(e, i, 0.5);                       // let the ring settle
+    CHECK(saved_cutoff(get(e, i, "state")) == initialCutoff,
+          "resuming audio does not reapply edits to the new preset");
     const uint8_t unmatchedRelease[]{0x80, 60, 0};
     e->midi(i, unmatchedRelease, 3);
     render_rms(e, i, 0.05);
@@ -92,8 +187,8 @@ int main(int argc, char **argv)
     CHECK(rms > 0.001, "note 60 -> rms %.4f peak %.3f", rms, pk);
     e->midi(i, off, 3);
     render_rms(e, i, 1.0);
-    CHECK(get(e, i, "debug_info").find("reserve=512") != std::string::npos,
-          "the first played key's release selects the playing reserve");
+    CHECK(get(e, i, "debug_info").find("reserve=768") != std::string::npos,
+          "the first played key's release preserves the live reserve");
     printf("%s\n", get(e, i, "debug_info").c_str());
     printf("stats: %s\n", get(e, i, "engine_stats").c_str());
 
@@ -187,6 +282,10 @@ int main(int argc, char **argv)
           get(e, i, "cutoff").c_str(), get(e, i, "bank_index").c_str(), get(e, i, "preset").c_str());
 
     if (singleRom) {
+        e->set_param(i, "state", pausedState.c_str());
+        render_rms(e, i, 0.5);
+        CHECK(saved_cutoff(get(e, i, "state")) == pausedCutoff &&
+              get(e, i, "cutoff") == std::to_string(pausedCutoff), "the edit saved while paused restores in a new instance");
         e->destroy(i);
         printf(fails ? "FAILED\n" : "PASSED (one ROM)\n");
         return fails ? 1 : 0;

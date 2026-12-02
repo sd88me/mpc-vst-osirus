@@ -32,6 +32,7 @@ public:
 	bool sendSysex(const synthLib::SysexBuffer& _data, std::vector<synthLib::SMidiEvent>& _responses, synthLib::MidiEventSource _source);
 
 	bool writeSingle(BankNumber _bank, uint8_t _program, const TPreset& _data);
+	bool loadMpcSingle(const TPreset& _data);
 	bool writeMulti(BankNumber _bank, uint8_t _program, const TPreset& _data);
 	bool requestMulti(BankNumber _bank, uint8_t _program, TPreset& _data);
 	bool requestSingle(BankNumber _bank, uint8_t _program, TPreset& _data);

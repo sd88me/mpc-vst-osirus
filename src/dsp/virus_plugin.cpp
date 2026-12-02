@@ -36,7 +36,6 @@
 #include <stdarg.h>
 #include <algorithm>
 #include <array>
-#include <bitset>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -55,6 +54,9 @@
 #include "virusLib/deviceModel.h"
 #include "synthLib/midiToSysex.h"
 #include "dsp56kEmu/audio.h"
+#if defined(__aarch64__)
+#include "dsp56kEmu/jit.h"
+#endif
 #include "dsp56kBase/semaphore.h"
 #include "synthLib/audioTypes.h"
 #include "synthLib/midiTypes.h"
@@ -109,15 +111,17 @@ typedef struct plugin_api_v2 {
 #define HEADROOM_CC7        100
 #define HEADROOM_MAKEUP     1.9f
 #define MIDI_FIFO_SIZE      4096  /* bytes */
-static constexpr int startupReserve = 768;
-static constexpr int playingReserve = 512;
+// Keep the startup reserve during live playback so a burst of host callbacks
+// can be served after the first note release, without a larger ring.
+static constexpr int liveReserve = 768;
+static constexpr int offlineRenderChunk = 512;
 static constexpr int resampleMaxOut = EMU_CHUNK + 4;
 // The producer stops at the reserve or the offline request, plus at most one chunk.
 static constexpr int AUDIO_RING_SIZE = 1024;
 #define VIRUS_STATE_VERSION 3
 
-static_assert(startupReserve % EMU_CHUNK == 0, "The startup prefill writes whole chunks");
-static_assert(std::max(startupReserve, playingReserve) + resampleMaxOut < AUDIO_RING_SIZE,
+static_assert(liveReserve % EMU_CHUNK == 0, "The startup prefill writes whole chunks");
+static_assert(std::max(liveReserve, offlineRenderChunk) + resampleMaxOut < AUDIO_RING_SIZE,
               "The stereo ring must hold both reserves and the final producer chunk");
 static_assert(std::atomic<int>::is_always_lock_free && sizeof(std::atomic<int>) == 4,
               "Linux futexes require a 32-bit lock-free word");
@@ -635,8 +639,6 @@ struct virus_shm_t {
     int16_t audio_ring[AUDIO_RING_SIZE * 2];
     std::atomic<int> ring_read{0};
     std::atomic<int> ring_write{0};
-    std::atomic<int> outputReserve{startupReserve};
-    std::bitset<128> startupNotes;  // Emulator thread only, until the first played key is released.
     // Absolute engine-rate output frame requested by the host. -1 permits live prefetch.
     std::atomic<int64_t> offlineUntil{-1};
     osirus::MpcOfflineMidi offlineMidi;
@@ -1249,7 +1251,7 @@ static bool child_drain_pending_params(virus_shm_t *shm,
             page, 0x00 /* part 0 — DSP expects 0 in single mode */, cc, val, 0xF7
         };
         std::vector<synthLib::SMidiEvent> responses;
-        mc->sendSysex(sysex, responses, synthLib::MidiEventSource::Host);
+        mc->sendSysex(sysex, responses, synthLib::MidiEventSource::Editor);
     }
     return changed;
 }
@@ -1281,7 +1283,7 @@ static void child_handle_single_io(virus_shm_t *shm,
         uint32_t req = shm->pending_single_req_gen;
         virusLib::ROMFile::TPreset single{};
         for (int i = 0; i < 512; i++) single[i] = shm->pending_single[i];
-        mc->writeSingle(virusLib::BankNumber::EditBuffer, virusLib::SINGLE, single);
+        mc->loadMpcSingle(single);
         child_sync_params_from_preset(shm, single);
         for (int i = 0; i < 512; i++) shm->current_single[i] = single[i];
         __sync_synchronize();   /* publish the 512 bytes before the valid flag */
@@ -1404,7 +1406,7 @@ static bool child_process_midi_fifo(virus_shm_t *shm,
                         if (saved != PARAM_NOT_SAVED) single[preset_param_offset(g_params[i])] = saved;
                     }
                 }
-                mc->writeSingle(virusLib::BankNumber::EditBuffer, virusLib::SINGLE, single);
+                mc->loadMpcSingle(single);
                 child_sync_params_from_preset(shm, single);
                 for (int i = 0; i < 512; i++) shm->current_single[i] = single[i];
                 __sync_synchronize();   /* publish the 512 bytes before the valid flag */
@@ -1431,15 +1433,6 @@ static bool child_process_midi_fifo(virus_shm_t *shm,
         }
 
         child_send_midi(mc, msg, len);
-        if (len == 3 && shm->outputReserve.load(std::memory_order_relaxed) == startupReserve) {
-            const unsigned key = msg[1] & 0x7f;
-            if (status == 0x90 && msg[2] != 0)
-                shm->startupNotes.set(key);
-            else if ((status == 0x80 || status == 0x90) && shm->startupNotes.test(key))
-                shm->outputReserve.store(playingReserve, std::memory_order_relaxed);
-            else if (status == 0xb0 && (key == 120 || key == 123))
-                shm->startupNotes.reset();
-        }
 
         if ((change_mask & (PROGRAM_SELECTION_BANK_CHANGED | PROGRAM_SELECTION_PRESET_CHANGED)) != 0) {
             child_update_preset_name(shm, mc, rom);
@@ -1722,6 +1715,13 @@ static void child_main_impl(virus_shm_t *shm) {
         throw;
     }
     const std::unique_ptr<virusLib::DspSingle> dsp_owner(dsp1);
+#if defined(__aarch64__)
+    // Code generation runs on the DSP thread. On the One G2 the optimizer
+    // stalls cold note playback, even when steady-state CPU has headroom.
+    auto jitConfig = dsp1->getJIT().getConfig();
+    jitConfig.enableOptimizer = false;
+    dsp1->getJIT().setConfig(jitConfig);
+#endif
     vlog("[child] createDspInstances OK");
 
     /* 3. Create Microcontroller */
@@ -1788,6 +1788,16 @@ static void child_main_impl(virus_shm_t *shm) {
     vlog("[child] bootDSPs...");
     virusLib::Device::bootDSPs(dsp1, dsp2, *rom, false, &shm->child_shutdown);
     if (shm->child_shutdown) return;
+    // Keep the worker's statistics available without writing to the host's
+    // shared console from a DSP thread. Set the flags on their owning thread.
+    for (auto* dsp : {dsp1, dsp2}) {
+        if (!dsp) continue;
+        auto* worker = dsp->getDSPThread();
+        dsp->runOnDspThread([worker] {
+            worker->setLogToDebug(false);
+            worker->setLogToStdout(false);
+        });
+    }
     vlog("[child] bootDSPs OK");
     const auto dsp_handle = dsp1->getDSPThread()->nativeHandle();
     placement.assign(dsp_handle);
@@ -1821,6 +1831,7 @@ static void child_main_impl(virus_shm_t *shm) {
 
         /* 7. Initialize */
         if (shm->child_shutdown) return;
+        mc->enableHdi08FlowControl();
         mc->sendInitControlCommands(127);
         for (int i = 0; i < 8; i++)
             dsp1->processAudio(inputs, outputs, BOOT_CHUNK, 0);
@@ -1916,7 +1927,7 @@ static void child_main_impl(virus_shm_t *shm) {
         outputs[0] = wl; outputs[1] = wr_buf;
 
         constexpr int warmup_blocks = 64;
-        constexpr int prefill_blocks = startupReserve / EMU_CHUNK;
+        constexpr int prefill_blocks = liveReserve / EMU_CHUNK;
         for (int fill = 0; fill < warmup_blocks; fill++) {
             if (shm->child_shutdown) return;
             dsp1->processAudio(inputs, outputs, EMU_CHUNK, 0);
@@ -1956,11 +1967,11 @@ static void child_main_impl(virus_shm_t *shm) {
         float proc_l[EMU_CHUNK], proc_r[EMU_CHUNK];
         resamp_state_t rs; memset(&rs, 0, sizeof(rs));
         int refresh_ctr = 0;
-        int64_t framesProduced = startupReserve;
+        int64_t framesProduced = liveReserve;
         const auto outputReady = [&] {
             const auto until = shm->offlineUntil.load(std::memory_order_acquire);
             return until >= 0 ? framesProduced >= until :
-                shm_ring_available(shm) >= shm->outputReserve.load(std::memory_order_relaxed);
+                shm_ring_available(shm) >= liveReserve;
         };
 
         while (!shm->child_shutdown) {
@@ -2000,6 +2011,7 @@ static void child_main_impl(virus_shm_t *shm) {
             outputs[0] = proc_l; outputs[1] = proc_r;
 
             const int64_t t0 = now_us();
+            mc->refillMidiQueues();
             dsp1->processAudio(inputs, outputs, EMU_CHUNK, EMU_CHUNK);
             const int64_t now = now_us();
             const int64_t dt = now - t0;
@@ -2131,8 +2143,6 @@ static void kill_child_and_reset(virus_instance_t *inst) {
     /* Reset transient state but keep config */
     shm->ring_read = 0;
     shm->ring_write = 0;
-    shm->outputReserve.store(startupReserve, std::memory_order_relaxed);
-    shm->startupNotes.reset();
     shm->offlineUntil.store(-1, std::memory_order_relaxed);
     shm->offlineMidi.stop();
     shm->dsp_cpu_pct = 0;
@@ -3467,7 +3477,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
             (long long)(shm->prof_process_us_total / blocks),
             shm->prof_process_max_us,
             (double)shm->prof_peak_level,
-            (int)inst->emu_thread_joinable, shm->outputReserve.load(std::memory_order_relaxed));
+            (int)inst->emu_thread_joinable, liveReserve);
     }
     if (strcmp(key, "prof_reset") == 0) {
         shm->prof_process_us_total = 0;
@@ -3676,14 +3686,14 @@ void osirus_begin_offline_block(void* instance, double engineOffset, bool musica
         // Allow audio already prefetched by the live producer and the native
         // blocks in flight to drain during preroll. A render without preroll
         // needs additional lead, which stays fixed for that whole take.
-        inst->offlineSafeFrame = inst->clockFramesRead + startupReserve + 4 * EMU_CHUNK;
+        inst->offlineSafeFrame = inst->clockFramesRead + liveReserve + 4 * EMU_CHUNK;
         inst->shm->offlineUntil.store(inst->clockFramesRead, std::memory_order_release);
         inst->shm->transportGeneration.fetch_add(1, std::memory_order_release);
     }
     // Keep this origin even after rendering the slices before a MIDI event.
     inst->offlineBlockFrame = inst->clockFramesRead + engineOffset;
     if (musical && inst->offlineMidiLead == 0)
-        inst->offlineMidiLead = std::max<double>(playingReserve, inst->offlineSafeFrame - inst->offlineBlockFrame);
+        inst->offlineMidiLead = std::max<double>(offlineRenderChunk, inst->offlineSafeFrame - inst->offlineBlockFrame);
 }
 
 void osirus_end_offline(void* instance) {
@@ -3709,7 +3719,7 @@ void osirus_end_offline(void* instance) {
 
 static double native_frame(const virus_instance_t* inst, double engineFrame, double lead) {
     return inst->shm->firstResampledDspFrame.load(std::memory_order_relaxed) +
-        (engineFrame + lead - startupReserve) * RESAMPLE_RATIO;
+        (engineFrame + lead - liveReserve) * RESAMPLE_RATIO;
 }
 
 void osirus_offline_midi(void* instance, const uint8_t* midi, int size, double blockOffset) {
@@ -3727,8 +3737,7 @@ void osirus_song_pos(void* instance, double ppq, double bpm, int playing, int fr
     update_clock_generation(inst);
 
     // Allow for the prefetched output and the native DSP chunk already in flight.
-    // Keep the transport timeline continuous when the output reserve drains after release.
-    constexpr int clockLookahead = startupReserve + 3 * EMU_CHUNK;
+    constexpr int clockLookahead = liveReserve + 3 * EMU_CHUNK;
     const double lead = inst->offlineActive && inst->offlineMidiLead != 0 ? inst->offlineMidiLead : clockLookahead;
     const double frame = native_frame(inst, inst->clockFramesRead + engineOffset, lead);
     inst->shm->midiClock.schedule(inst->shm->transportGeneration.load(std::memory_order_relaxed), frame,
@@ -3789,7 +3798,7 @@ static void render_block(void *instance, int16_t *out, int frames, bool offline)
             memcpy(out + first * 2, shm->audio_ring, (to_read - first) * 2 * sizeof(int16_t));
         inst->clockFramesRead += to_read;
         shm->ring_read.store((rd + to_read) % AUDIO_RING_SIZE, std::memory_order_release);
-        if (!inst->offlineActive && avail - to_read < shm->outputReserve.load(std::memory_order_relaxed))
+        if (!inst->offlineActive && avail - to_read < liveReserve)
             shm->wakeOutput();
     }
 
@@ -3828,11 +3837,11 @@ static void v2_render_block(void *instance, int16_t *out, int frames) {
 }
 
 void osirus_render_offline(void *instance, int16_t *out, int frames) {
-    // Every offline request must fit even after the producer switches to its lower watermark.
-    while (frames > playingReserve) {
-        render_block(instance, out, playingReserve, true);
-        out += playingReserve * 2;
-        frames -= playingReserve;
+    // Keep offline waits bounded to a request that fits comfortably in the ring.
+    while (frames > offlineRenderChunk) {
+        render_block(instance, out, offlineRenderChunk, true);
+        out += offlineRenderChunk * 2;
+        frames -= offlineRenderChunk;
     }
     render_block(instance, out, frames, true);
 }

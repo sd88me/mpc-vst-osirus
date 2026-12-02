@@ -22,7 +22,7 @@ namespace
 
 int main()
 {
-	static MidiInputQueue queue;	// about 1 MB, too big for the stack of a main thread on Windows
+	static MidiInputQueue queue;
 	uint32_t next = 0;
 
 	// the reader side, checks that the events arrive in the order they were written
@@ -42,12 +42,16 @@ int main()
 	for(uint32_t i=0; i<count; ++i)
 		queue.push_back(event(i));
 
-	// the ring delivers what it holds, the rest follows once the writer refills it before the next block
+	// The ring delivers what it holds. The writer refills it before each subsequent block.
 	read();
 	check(next == MidiInputQueue::RingSize);
-	queue.refill();
-	read();
-	check(next == count);
+	while(next < count)
+	{
+		const auto before = next;
+		queue.refill();
+		read();
+		check(next > before && next <= count);
+	}
 
 	// an event written while others still wait in the overflow goes behind them
 	for(uint32_t i=0; i<MidiInputQueue::RingSize + 10; ++i)

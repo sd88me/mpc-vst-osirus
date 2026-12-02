@@ -60,7 +60,7 @@ void notes(const mpc_engine_t& engine, void* instance, uint8_t status, uint8_t v
 int main(int argc, char** argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <data dir> [minutes] [seconds per patch] [CC7] [velocity] [instances] [patches|held|idle|paused]\n", argv[0]);
+        fprintf(stderr, "usage: %s <data dir> [minutes] [seconds per patch] [CC7] [velocity] [instances] [patches|held|idle|paused] [block period multiplier]\n", argv[0]);
         return 2;
     }
     const double minutes = argc > 2 ? atof(argv[2]) : 5.0;
@@ -69,8 +69,10 @@ int main(int argc, char** argv)
     const int velocity = argc > 5 ? atoi(argv[5]) : 120;
     const int count = argc > 6 ? atoi(argv[6]) : 1;
     const std::string scenario = argc > 7 ? argv[7] : "patches";
+    const double blockPace = argc > 8 ? std::strtod(argv[8], nullptr) : 1.0;
     const bool paused = scenario == "paused";
     if (!std::isfinite(minutes) || !std::isfinite(patchInterval) || minutes <= 0 || patchInterval <= 0 ||
+        !std::isfinite(blockPace) || blockPace < 1.0 || blockPace > 60.0 ||
         count < 1 || count > 2 || cc7 < -1 || cc7 > 127 || velocity < 1 || velocity > 127 ||
         (scenario != "patches" && scenario != "held" && scenario != "idle" && !paused)) {
         fprintf(stderr, "invalid benchmark arguments\n");
@@ -101,7 +103,7 @@ int main(int argc, char** argv)
     printf("READY pid=%ld model=%s scenario=%s instances=%d minutes=%.2f\n",
            static_cast<long>(getpid()), get(engine, instances[0].handle, "rom_name").c_str(), scenario.c_str(), count, minutes);
     fflush(stdout);
-    const auto period = std::chrono::duration<double>(double(frames) / sampleRate);
+    const auto period = std::chrono::duration<double>(blockPace * frames / sampleRate);
     const long warmup = static_cast<long>(2.0 * sampleRate / frames);
     const long total = std::max(1L, static_cast<long>(minutes * 60 * sampleRate / frames));
     const long perPatch = std::max(1L, static_cast<long>(patchInterval * sampleRate / frames));
