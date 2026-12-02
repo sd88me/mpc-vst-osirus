@@ -11,7 +11,7 @@ The December 1, 2026 ARM64 performance audit used MPC Plugin SDK 1.1 and a Gearm
 | BLD-02 | SDK 1.1 package validator | Pass | Zero errors and zero warnings. |
 | AUD-01 / AUD-03 | Release audio probe on MPC | Pass for audibility | At 44.1 kHz, live and explicit offline runs produced 132,224 frames with RMS 0.079333. The 48 kHz offline probe produced 144,000 frames with RMS 0.079859. The 48 kHz dropout counter started and ended at 1. |
 | PERF-01 | Two-instance patch sweep on MPC | Fail for zero dropouts | One candidate pass reported 77.91% of one core, 15.46 µs p99 and 39.67 µs maximum driver render time. Instance dropout counts were 0 and 1. This is a diagnostic result for that pass. |
-| AUD-05 | MPC application | Non exécuté for this candidate | The audit ran harnesses. The Arranger clip must be checked with the source muted, including after reopening. |
+| AUD-05 | MPC application | Not run for this candidate | The audit ran harnesses. The Arranger clip must be checked with the source muted, including after reopening. |
 
 The audit logs were `suite.log`, `bounce-repeat.log`, `release-audio.log`, `bench.log` and `package-validation.log` under the local `build/performance-audit/` directory. For a repeat, use the same ROM fixture privately, run the clock, engine and VST harnesses at the indicated rates, and record suspension, recovery, dropouts and the reserve reported by the exact build. The current JIT and memory changes still need a matched ARM64 A/B and final candidate audio validation.
 
