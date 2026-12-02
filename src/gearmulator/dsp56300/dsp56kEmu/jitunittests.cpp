@@ -1095,7 +1095,7 @@ namespace dsp56k
 				runTest([&]()
 				{
 					dsp.y0(0x218dec);
-					dsp.regs().a.var = 0x00008000000000;
+					dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0x00008000000000)));
 					dsp.setSR(0x0800d4);
 					dsp.memory().set(MemArea_P, 0, 0x0600a0 | (count << 8));
 					dsp.memory().set(MemArea_P, 1, 0x018050); // div y0,a
@@ -1103,7 +1103,7 @@ namespace dsp56k
 				},
 				[&]()
 				{
-					verify(dsp.regs().a.var == static_cast<int64_t>(expectedValues[count - 1]));
+					verify(dsp.aluA().var == static_cast<int64_t>(expectedValues[count - 1]));
 				});
 			}
 		}
@@ -1207,13 +1207,14 @@ namespace dsp56k
 			DivisionCase{12, 0x000400, 0x00000400000000, 0x0800d4, 0x000004000007ff, 0x0800d5},
 			DivisionCase{24, 0xfffc00, 0xfffffbffffffff, 0x0800d5, 0xfffffbff800000, 0x0800d4},
 			DivisionCase{12, 0x000000, 0x00000000000001, 0x0800d5, 0x00000000001fff, 0x0800d5},
-			DivisionCase{12, 0x000400, 0x00080400000000, 0x080095, 0x80000400000fff, 0x0800d7},
+			// The final result has bit 55 set, so DIV clears carry.
+			DivisionCase{12, 0x000400, 0x00080400000000, 0x080095, 0x80000400000fff, 0x0800d6},
 		})
 		{
 			runTest([&]()
 			{
 				dsp.y0(test.divisor);
-				dsp.regs().a.var = test.accumulator;
+				dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(test.accumulator)));
 				dsp.setSR(test.status);
 				dsp.memory().set(MemArea_P, 0, 0x0600a0 | (test.count << 8));
 				dsp.memory().set(MemArea_P, 1, 0x018050);
@@ -1221,7 +1222,7 @@ namespace dsp56k
 			},
 			[&]()
 			{
-				verify(dsp.regs().a.var == static_cast<int64_t>(test.expectedAccumulator));
+				verify(dsp.aluA().var == static_cast<int64_t>(test.expectedAccumulator));
 				verify(dsp.getSR().var == test.expectedStatus);
 			});
 		}

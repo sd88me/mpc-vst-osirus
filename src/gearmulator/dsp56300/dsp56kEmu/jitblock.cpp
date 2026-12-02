@@ -48,7 +48,7 @@ namespace dsp56k
 		return length + opcodes.getOpcodeLength(repA);
 	}
 
-	void JitBlock::getInfo(JitBlockInfo& _info, const DSP& _dsp, const TWord _pc, const JitConfig& _config, const MmuArray<JitCacheEntry>& _cache, const std::set<TWord>& _volatileP, const std::map<TWord, TWord>& _loopStarts, const std::set<TWord>& _loopEnds, std::vector<TWord>* _opCycles/* = nullptr*/)
+	void JitBlock::getInfo(JitBlockInfo& _info, const DSP& _dsp, const TWord _pc, const JitConfig& _config, const JitCache& _cache, const std::set<TWord>& _volatileP, const std::map<TWord, TWord>& _loopStarts, const std::set<TWord>& _loopEnds, std::vector<TWord>* _opCycles/* = nullptr*/)
 	{
 		const auto& opcodes = _dsp.opcodes();
 
@@ -134,9 +134,9 @@ namespace dsp56k
 		// true if any P word in [_begin, _end) belongs to a block already
 		auto isExistingCode = [&_cache](const TWord _begin, const TWord _end)
 		{
-			for(auto pc = _begin; pc < _end && pc < _cache.size(); ++pc)
+			for (auto pc = _begin; pc < _end; ++pc)
 			{
-				if(_cache[pc].block)
+				if (_cache.getBlock(pc))
 					return true;
 			}
 			return false;
@@ -407,7 +407,7 @@ namespace dsp56k
 		}
 	}
 
-	bool JitBlock::emit(JitBlockRuntimeData& _rt, JitBlockChain* _chain, const TWord _pc, const MmuArray<JitCacheEntry>& _cache, const std::set<TWord>& _volatileP, const std::map<TWord, TWord>& _loopStarts, const std::set<TWord>& _loopEnds, bool _profilingSupport)
+	bool JitBlock::emit(JitBlockRuntimeData& _rt, JitBlockChain* _chain, const TWord _pc, const JitCache& _cache, const std::set<TWord>& _volatileP, const std::map<TWord, TWord>& _loopStarts, const std::set<TWord>& _loopEnds, bool _profilingSupport)
 	{
 		JitBlockGenerating generating(_rt);
 		m_currentJitBlockRuntimeData = &_rt;

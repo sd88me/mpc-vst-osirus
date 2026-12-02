@@ -93,12 +93,20 @@ namespace dsp56k
 			for (size_t i = 0; i < m_numBlocks; ++i)
 			{
 				auto* target = basePtr + i * _blockSize * sizeof(T);
-				if (!m_mmu.mapRegion(m_defaultBlockOffset, blockBytes, target))
+				if (!m_mmu.mapRegion(m_defaultBlockOffset, blockBytes, target, true))
 				{
 					m_mmu.releaseAll();
 					return initFallback();
 				}
 			}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+			if (!m_mmu.makeSparseRangeAccessible(basePtr, totalBytes))
+			{
+				m_mmu.releaseAll();
+				return initFallback();
+			}
+#endif
 
 			m_ptr = reinterpret_cast<T*>(basePtr);
 			m_size = totalElements;
@@ -236,8 +244,10 @@ namespace dsp56k
 			const auto backingOffset = blockIdx * blockBytes;
 			auto* target = reinterpret_cast<uint8_t*>(m_ptr) + blockIdx * blockBytes;
 
-			// Unmap the current (shared default) mapping for this block
+			// Linux MAP_FIXED replaces the current alias within our reservation in one call.
+#ifndef __linux__
 			m_mmu.unmapRegion(target);
+#endif
 
 			// Map to the block's own private region in the backing store
 			if (!m_mmu.mapRegion(backingOffset, blockBytes, target))

@@ -295,6 +295,18 @@ namespace dsp56k
 		return nullptr;
 	}
 
+#ifdef __linux__
+	bool MmuHelper::makeSparseRangeAccessible(void* _addr, const size_t _byteSize)
+	{
+		// A host with MCL_FUTURE can mark PROT_NONE views as locked. Drop that
+		// lock before mprotect, otherwise enabling access populates every alias.
+		if (munlock(_addr, _byteSize) == 0 && mprotect(_addr, _byteSize, PROT_READ | PROT_WRITE) == 0)
+			return true;
+		LOG("MmuHelper: failed to enable sparse range, err " << errno);
+		return false;
+	}
+#endif
+
 	bool MmuHelper::unmapRegion(void* _addr)
 	{
 		const auto it = m_mappedRegions.find(_addr);

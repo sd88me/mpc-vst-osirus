@@ -54,6 +54,11 @@ namespace dsp56k
 		// Returns the mapped address on success, nullptr on failure
 		void* mapRegion(size_t _backingByteOffset, size_t _byteSize, void* _targetAddr, bool _scratch = false);
 
+#ifdef __linux__
+		// Make a range mapped with _scratch accessible without faulting in or locking its aliases.
+		static bool makeSparseRangeAccessible(void* _addr, size_t _byteSize);
+#endif
+
 		// Unmap a previously mapped region
 		bool unmapRegion(void* _addr);
 
