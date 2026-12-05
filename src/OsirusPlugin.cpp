@@ -23,6 +23,7 @@
 // kept by the engine and returned from a save until it can be applied.
 
 #include "mpc_plugin.h"
+#include "pad_favourites.h"
 #include "MpcBounce.h"
 
 extern "C" {
@@ -67,7 +68,7 @@ void osirus_song_pos(void* instance, double ppq, double bpm, int playing, int fr
 #endif
 #define OSIRUS_FOURCC(...) MPC_FOURCC(__VA_ARGS__)   // expands OSIRUS_UID before MPC_FOURCC counts its arguments
 #ifndef OSIRUS_VERSION
-#define OSIRUS_VERSION 1000
+#define OSIRUS_VERSION 1101
 #endif
 
 namespace {
@@ -243,7 +244,11 @@ public:
                 if (offline)
                     osirus_offline_midi(inst_, e.data, e.size, e.sampleOffset * step_);
                 else
-                    eng_->midi(inst_, e.data, e.size);
+                {
+                    const auto pad = padFavourites_.midi(e.data, e.size, !ctx.transport.playing && !loading_.load());
+                    if (pad == PadFavourites::MidiResult::Pass) eng_->midi(inst_, e.data, e.size);
+                    if (pad == PadFavourites::MidiResult::Recall) wakeWorker();
+                }
             }
             int end = ctx.numFrames;
             if (mi < ctx.numMidiEvents) end = std::min(std::max(ctx.midi[mi].sampleOffset, frame + 1), ctx.numFrames);
@@ -262,6 +267,12 @@ public:
     {
         if (index < 0 || index >= kNumParams || !inst_) return;
         if (t_pushing == index) return;          // the host echoing what the worker just told it
+        if (index == kPadFavBank)
+        {
+            if (!loading_.load() && std::isfinite(plain))
+                padFavourites_.setBank(static_cast<int>(std::lround(std::clamp(plain, 0.0f, 4.0f))));
+            return;
+        }
         const PSpec& s = g_pspecs[index];
         if (s.flags & (kUi | kReserved)) return;
         handleParameterChange(index, plain, s);
@@ -364,7 +375,13 @@ private:
 public:
     bool formatValue(int index, float plain, std::string& out) override
     {
-        (void)plain;
+        if (index == kPadFavBank)
+        {
+            static const char* const banks[] = {"Off", "1-16", "17-32", "33-48", "49-64"};
+            const float value = std::isfinite(plain) ? std::clamp(plain, 0.0f, 4.0f) : 0.0f;
+            out = banks[static_cast<int>(std::lround(value))];
+            return true;
+        }
         if (index < 0 || index >= kNumParams) return false;
         const PSpec& s = g_pspecs[index];
         char buf[128];
@@ -384,6 +401,9 @@ public:
     void loadExtraState(const uint8_t* data, size_t size) override
     {
         if (!data || !size) return;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);   // the host re-picks the saved program after a project load: the project's sound wins
         closeKeyboard(true);                      // a project saved with the keyboard open restored kb_open = 1: push it closed
         applyState(std::string(reinterpret_cast<const char*>(data), strnlen(reinterpret_cast<const char*>(data), size)));
@@ -395,6 +415,9 @@ public:
         if (!data || !size) return false;
         const std::string s(data, strnlen(data, size));
         if (!isState(s)) return false;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);
         closeKeyboard(true);
         applyState(s);
@@ -637,6 +660,16 @@ private:
     bool tickOnce(bool force, bool active = true)
     {
         if (!inst_) return false;
+        if (padFavourites_.pending())
+        {
+            std::lock_guard<std::mutex> padLock(padRecallMu_);
+            if (const int slot = padFavourites_.take(); slot >= 0 && !loading_.load() && engineReady())
+            {
+                char value[8];
+                std::snprintf(value, sizeof value, "%d", slot);
+                engineSet("pad_favourite", value);
+            }
+        }
         const long long now = nowMs();
         bounce_.expire(now);
         if (get(kArmBounce) >= 0.5f && !bounce_.isArmed()) pushValue(kArmBounce, 0.f);
@@ -771,11 +804,13 @@ private:
     // pass would freeze it for good (SDK-PORTING.md, Vavra lessons).
     void refreshFavNames()   // worker thread
     {
-        char b[64], k[32];
+        char b[64], k[32], model[16] = {};
         if (!engineGet("fav_gen", b, sizeof b)) return;
         const long gen = std::atol(b);
-        if (gen == favGen_) return;
+        engineGet("rom_model", model, sizeof model);
+        if (gen == favGen_ && model[0] == favModel_) return;
         favGen_ = gen;
+        favModel_ = model[0];
         bool any = false;
         for (int i = 0; i < kFavSlots; ++i)
         {
@@ -824,10 +859,13 @@ private:
     std::vector<float> lastPos_;               // the host's last position, for settle()
     std::vector<uint32_t> textHash_;
     std::atomic<long long> ignoreProgUntil_{0};
+    PadFavourites padFavourites_;
+    std::mutex padRecallMu_; // Serialize pad recall with project restoration.
     int lastProgram_ = 0;   // worker thread
     float romBcSeen_ = -1.0f;   // worker thread: the engine's rom_bc last read
     std::atomic<bool> romBcUndo_{false};   // the host wrote rom_bc: put the engine's value back
     long favGen_ = -1;      // worker thread: the engine's fav_gen the names were read at
+    char favModel_ = 0;
     // audio thread: resampler
     double step_ = 1.0, frac_ = 0;
     int have_ = 0, srcPos_ = 0, srcLen_ = 0;

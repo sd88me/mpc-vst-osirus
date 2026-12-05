@@ -210,6 +210,9 @@ static void checkBounceTiming(int rate)
     const int blocksPerSecond = rate / frames;
     int before = -1, after = -1;
     std::sscanf(eng(e, "engine_stats").c_str(), "DROPOUTS %d", &before);
+    const auto liveInfo = eng(e, "debug_info");
+    const auto reserveOffset = liveInfo.find("reserve=");
+    const auto liveReserve = reserveOffset == std::string::npos ? std::string{} : liveInfo.substr(reserveOffset);
     g_process_level = 0;
     g_rate = rate;
     int firstTake[3] = {};
@@ -269,7 +272,10 @@ static void checkBounceTiming(int rate)
     run(e, 40, {{0x90, 48, 100}}, frames, true, &liveOnset);
     run(e, 40, {{0x80, 48, 0}});
     CHECK(liveOnset >= 0 && liveOnset < rate / 20, "live after bounce at %d Hz (%d frames)", rate, liveOnset);
-    CHECK(eng(e, "debug_info").find("reserve=768") != std::string::npos, "live releases preserve the 768-frame reserve after bounce");
+    const auto resumedInfo = eng(e, "debug_info");
+    const auto resumedReserve = resumedInfo.find("reserve=");
+    CHECK(!liveReserve.empty() && resumedReserve != std::string::npos && resumedInfo.substr(resumedReserve) == liveReserve,
+          "live releases preserve the configured reserve after bounce (%s)", liveReserve.c_str());
     closeEffect(e);
     g_process_level = 2;
 }
@@ -305,14 +311,11 @@ static void checkClosedResources(int threads, int descriptors, long long mapping
           "DSP mappings return to baseline (%lld -> %lld bytes)", mapping_bytes, mapped);
 }
 
-static void checkShutdown()
+static void checkShutdown(int threads, int descriptors, long long mapping_bytes)
 {
     std::printf("== instance shutdown\n");
     const char* log = std::getenv("OSIRUS_TEST_LOG");
     if (log) CHECK(setenv("OSIRUS_LOG", log, 1) == 0, "enable the diagnostic log");
-    const int threads = processEntries("/proc/self/task");
-    const int descriptors = processEntries("/proc/self/fd");
-    const long long mapping_bytes = dspMappingBytes();
     for (int i = 0; i < 6; ++i) {
         AEffect* early = open("Close during startup");
         std::this_thread::sleep_for(std::chrono::milliseconds(i * 5));
@@ -408,11 +411,16 @@ int main(int argc, char** argv)
         startNs += catchUp ? 10000 : period;
     }
     CHECK(!misclassified && !live.observing(), "paced callback starts and two catch-up blocks leave the live path nonblocking");
+    // Sample before starting any instance. A just-joined worker can still
+    // briefly appear in /proc while the kernel removes the task.
+    const int threads = processEntries("/proc/self/task");
+    const int descriptors = processEntries("/proc/self/fd");
+    const long long mappingBytes = dspMappingBytes();
     checkBounceTiming(44100);
     checkBounceTiming(48000);
     if (argc > 1 && std::strcmp(argv[1], "--bounce-only") == 0)
         return g_fail ? 1 : 0;
-    checkShutdown();
+    checkShutdown(threads, descriptors, mappingBytes);
     const char* legacyPath = argc > 1 ? argv[1] : "tests/data/legacy-0.2.11.chunk";
     const int BANK = idx("bank_index"), PRESET = idx("preset"), NEXT = idx("preset_next"), PNAME = idx("preset_name"), CUT = idx("cutoff"),
               KEY = idx("key_mode"), FMODE = idx("filter1_mode"), OCT = idx("octave_transpose"), PANIC = idx("all_notes_off"), GAIN = idx("gain"),
@@ -424,7 +432,7 @@ int main(int argc, char** argv)
     a->dispatcher(a, effGetEffectName, 0, 0, name, 0);
     CHECK(a->uniqueID == (VstInt32)0x4f737253, "uid OsrS (%08x)", (unsigned)a->uniqueID);
     CHECK(!std::strcmp(name, OSIRUS_EXPECT_NAME), "name \"%s\"", name);
-    CHECK(a->numParams == kNumParams && kNumParams == 351, "351 parameters, with Arm Bounce appended at the end (%d)", a->numParams);
+    CHECK(a->numParams == kNumParams && kNumParams == 352 && idx("reload_patch") == 351, "352 parameters, with reload_patch appended (%d)", a->numParams);
     CHECK(a->numPrograms == 64, "64 programs = the favourite slots (%d)", a->numPrograms);
     {
         int bad = 0, i = 0;
@@ -612,6 +620,11 @@ int main(int argc, char** argv)
         for (int i = 0; i < 100 && !(engi(a, "key_mode") == 1 && engi(a, "cutoff") == 33); i++) settle(a, 20);   // slow under ASan
         os_dbg_tick(a);
         CHECK(engi(a, "key_mode") == 1 && engi(a, "cutoff") == 33, "picking it brings back the sound as +FAV took it (key mode %d, cutoff %d)", engi(a, "key_mode"), engi(a, "cutoff"));
+        a->setParameter(a, CUT, norm(CUT, 77));
+        settle(a, 100);
+        CHECK(engi(a, "cutoff") == 77, "editing the recalled favourite changes the cutoff");
+        tap(a, idx("reload_patch"), 200);
+        CHECK(engi(a, "cutoff") == 33, "RELOAD restores the saved favourite's cutoff");
         tap(a, FDEL, 300);
         settle(a, 60);
         CHECK(engi(a, "fav_count") == fc0, "-FAV removes it (count %d)", engi(a, "fav_count"));

@@ -1,9 +1,12 @@
 // Engine-level test through the same interface the wrapper uses (mpc_engine): boots a ROM from <dir>/roms, plays
 // notes, changes bank and preset, checks the state chunk fits the wrapper's 8192-byte buffer and restores.
 // usage: osirus_engine_test <data dir with roms/> [seconds of audio per phase | --preset-output-stall]
+//        osirus_engine_test --rom-validation
 extern "C" {
 #include "engine.h"
 }
+#include "virusLib/romfile.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -14,9 +17,14 @@ extern "C" {
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 static int fails = 0;
 static double blockPace = 1.0;
+
+#ifndef OSIRUS_LIVE_RESERVE_FRAMES
+#define OSIRUS_LIVE_RESERVE_FRAMES 768
+#endif
 #define CHECK(c, ...) do { if (c) printf("ok   " __VA_ARGS__); else { printf("FAIL " __VA_ARGS__); fails++; } printf("\n"); } while (0)
 
 static std::string get(const mpc_engine_t *e, void *i, const char *k) {
@@ -53,6 +61,37 @@ static double render_rms(const mpc_engine_t *e, void *i, double secs, double *pe
     }
     if (peak) *peak = pk;
     return sqrt(sq / n);
+}
+
+static int check_rom_validation()
+{
+    using virusLib::DeviceModel;
+    using virusLib::ROMFile;
+    const std::string marker = "(C)ACCESS [";
+    CHECK(ROMFile::readOsVersion({marker.begin(), marker.end()}).empty(),
+          "an incomplete OS version marker is ignored");
+    const std::string version = marker + "build date][VC_650B]";
+    CHECK(ROMFile::readOsVersion({version.begin(), version.end()}) == "vc_650b",
+          "a complete OS version is recognized");
+
+    constexpr size_t firstChunk = 0x18000;
+    const auto makeImage = [](uint8_t sizeHigh, uint8_t sizeLow) {
+        std::vector<uint8_t> image(ROMFile::getRomSizeModelABC() / 2);
+        image[firstChunk + 1] = sizeHigh;
+        image[firstChunk + 2] = sizeLow;
+        return image;
+    };
+    CHECK(!ROMFile(makeImage(1, 1), "short.bin", DeviceModel::C).isValid(),
+          "a boot chunk with an incomplete header is rejected");
+    CHECK(!ROMFile(makeImage(0, 0), "invalid.bin", DeviceModel::C).isValid(),
+          "an invalid chunk length is rejected");
+    CHECK(!ROMFile(makeImage(255, 255), "truncated.bin", DeviceModel::C).isValid(),
+          "a chunk whose payload exceeds the file is rejected");
+    auto valid = makeImage(1, 3);
+    valid[firstChunk + 5] = 1;
+    CHECK(ROMFile(std::move(valid), "valid.bin", DeviceModel::C).isValid(),
+          "a complete boot chunk is accepted");
+    return fails ? 1 : 0;
 }
 
 static int check_preset_output_stall(const mpc_engine_t& engine, const char* data)
@@ -123,6 +162,8 @@ static int check_preset_output_stall(const mpc_engine_t& engine, const char* dat
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--rom-validation") == 0)
+        return check_rom_validation();
     if (argc < 2) { fprintf(stderr, "usage: %s <data dir> [seconds] [--single-rom]\n", argv[0]); return 2; }
     const double secs = argc > 2 ? atof(argv[2]) : 1.5;
     const bool singleRom = argc > 3 && strcmp(argv[3], "--single-rom") == 0;
@@ -177,9 +218,10 @@ int main(int argc, char **argv)
     CHECK(saved_cutoff(get(e, i, "state")) == initialCutoff,
           "resuming audio does not reapply edits to the new preset");
     const uint8_t unmatchedRelease[]{0x80, 60, 0};
+    const auto expectedReserve = "reserve=" + std::to_string(OSIRUS_LIVE_RESERVE_FRAMES);
     e->midi(i, unmatchedRelease, 3);
     render_rms(e, i, 0.05);
-    CHECK(get(e, i, "debug_info").find("reserve=768") != std::string::npos,
+    CHECK(get(e, i, "debug_info").find(expectedReserve) != std::string::npos,
           "an unmatched release preserves the startup reserve");
     uint8_t on[3] = {0x90, 60, 100}, off[3] = {0x80, 60, 0};
     e->midi(i, on, 3);
@@ -187,7 +229,7 @@ int main(int argc, char **argv)
     CHECK(rms > 0.001, "note 60 -> rms %.4f peak %.3f", rms, pk);
     e->midi(i, off, 3);
     render_rms(e, i, 1.0);
-    CHECK(get(e, i, "debug_info").find("reserve=768") != std::string::npos,
+    CHECK(get(e, i, "debug_info").find(expectedReserve) != std::string::npos,
           "the first played key's release preserves the live reserve");
     printf("%s\n", get(e, i, "debug_info").c_str());
     printf("stats: %s\n", get(e, i, "engine_stats").c_str());
@@ -234,27 +276,47 @@ int main(int argc, char **argv)
     CHECK(get(e, i, "bank_index") == "0", "bank tile 1 -> bank %s", get(e, i, "bank_index").c_str());
     e->set_param(i, "patch_page_prev", "1"); e->set_param(i, "patch_page_prev", "1");
     CHECK(get(e, i, "patch_page_text") == "PAGE 1 / 4", "page clamps at 1: %s", get(e, i, "patch_page_text").c_str());
+    const int bankCount = atoi(get(e, i, "bank_count").c_str());
+    if (bankCount <= 63) {
+        const auto page = get(e, i, "bank_page_text");
+        e->set_param(i, "bank_index", "63");
+        CHECK(get(e, i, "bank_index") == "0" && get(e, i, "bank_page_text") == page,
+              "an unavailable bank leaves the current page unchanged");
+    }
 
-    // more banks than the 16 tiles (OSIRUS_TEST_USER_BANKS=<files in banks/, sub-folders included>): the bank list pages, sub-folder names show
+    // More banks than one page (OSIRUS_TEST_USER_BANKS includes files in sub-folders).
     if (const char *ub = getenv("OSIRUS_TEST_USER_BANKS")) {
-        const int bc = atoi(get(e, i, "bank_count").c_str()), pages = (bc + 11) / 12;
+        constexpr int bankSlots = 12;
+        const int bc = atoi(get(e, i, "bank_count").c_str()), pages = (bc + bankSlots - 1) / bankSlots;
         printf("bank_count %d, %s\n", bc, get(e, i, "bank_page_text").c_str());
-        CHECK(bc > 16 && bc >= 6 + atoi(ub), "user banks loaded past 16 tiles: %d (files %s)", bc, ub);
+        CHECK(bc > bankSlots && bc >= 6 + atoi(ub), "user banks loaded across multiple pages: %d (files %s)", bc, ub);
         char want[32]; snprintf(want, sizeof want, "1 / %d", pages);
         CHECK(get(e, i, "bank_page_text") == want, "bank page text %s", get(e, i, "bank_page_text").c_str());
         e->set_param(i, "bank_page_next", "1");
         snprintf(want, sizeof want, "2 / %d", pages);
         CHECK(get(e, i, "bank_page_text") == want && !get(e, i, "bank_slot_1").empty(), "page 2: %s, first tile \"%s\"", get(e, i, "bank_page_text").c_str(), get(e, i, "bank_slot_1").c_str());
+        e->set_param(i, "bank_page_prev", "1");
         bool sub = false;
-        for (int pg = 0; pg < 2; pg++) {
-            for (int k = 1; k <= 16; k++) { char key[24]; snprintf(key, sizeof key, "bank_slot_%d", k); if (get(e, i, key).find('/') != std::string::npos) sub = true; }
-            e->set_param(i, pg ? "bank_page_next" : "bank_page_prev", "1");
+        for (int pg = 0; pg < pages; ++pg) {
+            for (int k = 1; k <= bankSlots; ++k) {
+                const auto key = "bank_slot_" + std::to_string(k);
+                if (get(e, i, key.c_str()).find('/') != std::string::npos) sub = true;
+            }
+            if (pg + 1 < pages) e->set_param(i, "bank_page_next", "1");
         }
+        for (int pg = pages; pg > 2; --pg) e->set_param(i, "bank_page_prev", "1");
         CHECK(sub, "a sub-folder bank is listed as <folder>/<file>");
+        for (int page = 1; page < 4; ++page) e->set_param(i, "patch_page_next", "1");
         e->set_param(i, "bank_slot_1", "1");
+        const int userPresetCount = atoi(get(e, i, "preset_count").c_str());
+        const int userPatchPages = (userPresetCount + 31) / 32;
+        const auto pageText = "PAGE " + std::to_string(userPatchPages) + " / " + std::to_string(userPatchPages);
+        CHECK(userPresetCount > 0 && get(e, i, "patch_page_text") == pageText && !get(e, i, "patch_slot_1").empty(),
+              "the selected user bank has %d presets and shows %s", userPresetCount, get(e, i, "patch_page_text").c_str());
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        CHECK(get(e, i, "bank_index") == "16" && get(e, i, "bank_slot_1_on") == "1", "page 2 tile 1 -> bank %s \"%s\"", get(e, i, "bank_index").c_str(), get(e, i, "bank_name").c_str());
+        CHECK(get(e, i, "bank_index") == std::to_string(bankSlots) && get(e, i, "bank_slot_1_on") == "1", "page 2 tile 1 -> bank %s \"%s\"", get(e, i, "bank_index").c_str(), get(e, i, "bank_name").c_str());
         e->set_param(i, "bank_index", "0");
+        CHECK(get(e, i, "preset_count") == "128", "ROM bank preset count is available immediately");
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
         CHECK(get(e, i, "bank_page_text").rfind("1 /", 0) == 0, "picking bank A follows to page 1: %s", get(e, i, "bank_page_text").c_str());
     }
