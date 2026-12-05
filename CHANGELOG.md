@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The [fork 1.1.1 qualification](docs/tests/2026-12-06-release-1.1.1.md) and the [earlier 1.1.0 candidate qualification](docs/tests/2026-12-05-release-1.1.0.md) record the exact packages tested on MPC One Gen 2.
+The [upstream contribution verification](docs/tests/2026-12-06-upstream-pr.md) records the current checks. The [fork 1.1.1 qualification](docs/tests/2026-12-06-release-1.1.1.md) and the [earlier 1.1.0 candidate qualification](docs/tests/2026-12-05-release-1.1.0.md) identify the packages tested on MPC One Gen 2.
 
 ### Presets
 

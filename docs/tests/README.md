@@ -28,3 +28,5 @@ For the Linux SDK host and engine checks, set `MPC_VST` to a compatible checkout
 | [Engine and bounce](2026-12-01-engine-and-bounce.md) and [Galaxpel](2026-12-02-galaxpel.md) | Engine and rendering regressions, skin generation and knob animation |
 
 Keep ROMs, user banks, project fixtures containing ROM data, and raw captures local. The dated reports identify the environment and artifact for each observation.
+
+See the [upstream contribution verification](2026-12-06-upstream-pr.md) for checks run while preparing the PR.
