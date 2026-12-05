@@ -12,6 +12,7 @@ Osirus for MPC as a whole is distributed under the **GNU General Public License 
 | Plugin glue (`virus_plugin.cpp`, `program_selection.*`) | `src/dsp/` | [schwung-virus](https://github.com/charlesvestal/schwung-virus) by Charles Vestal, GPL-3.0; changed for MPC (see `src/VENDORED.md`) |
 | Skin art: page backgrounds, knob filmstrip, header | `skin/galaxpel/`, derived `vst/images/` | The **"Galaxpel" skin by Emre Babus**, from gearmulator's Osirus plugin, GPL-3.0. Sections are cropped and scaled; controls are placed from its `.rml` |
 | Font | `vst/fonts/` | Bebas Neue by Ryoichi Tsunekawa (Dharma Type), SIL Open Font License 1.1 |
+| MPC Plugin SDK 1.1 headers and build tools used by Osirus | `vendor/mpc-plugin-builder-sdk/` | [inMusic Brands](https://github.com/inmusic-software/mpc-plugin-builder-sdk/commit/c2a720c87dd68cec2d95fe0382099f9b279c3707), [MIT licence](vendor/mpc-plugin-builder-sdk/LICENSE) |
 | Plugin wrapper (not in this repo) | `mpc-vst-plugins` | [sd88me/mpc-vst-plugins](https://github.com/sd88me/mpc-vst-plugins); its Steinberg-SDK-free VST2 header layer |
 
 ## Thanks

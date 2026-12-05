@@ -3,7 +3,8 @@
 # real time. Must print OK. OSIRUS_ROMS: a folder with your Virus ROM (default ~/roms/virus/Access Virus C (am29f040b_6v6)). OSIRUS_NAME: the build's name (beta tests).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SDK="${MPC_SDK:-$HOME/mpc-plugin-builder-sdk}"
+SDK="${MPC_SDK:-$PWD/vendor/mpc-plugin-builder-sdk}"
+[ -f "$SDK/framework/mpc_plugin.h" ] || { echo "MPC Plugin SDK header missing: $SDK/framework/mpc_plugin.h" >&2; exit 1; }
 MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
 ROMS="$(cd "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" && pwd)"
 python3 tools/gen_sdk_params.py >/dev/null
@@ -24,7 +25,8 @@ pf="$(mktemp -d)"; trap 'rm -rf "$pf"' EXIT
 mkdir -p "$pf/VST/osirus"; mkdir -p "$pf/VST/osirus/roms"; for f in "$ROMS"/*; do case "$f" in *Zone.Identifier) ;; *) cp "$f" "$pf/VST/osirus/roms/";; esac; done; cp plugin.json "$pf/"
 [ -n "${OSIRUS_FAVS:-}" ] && cp "$OSIRUS_FAVS" "$pf/VST/osirus/favourites.dat"   # a favourites file (the insert check needs some stored)
 set +e
-MPC_PLUGIN_FOLDER="$pf" ASAN_OPTIONS=detect_leaks=1 "$T/ostest" tests/data/legacy-0.2.11.chunk > "$T/log.txt" 2>&1
+MPC_PLUGIN_FOLDER="$pf" OSIRUS_TEST_LOG="$pf/lifecycle.log" ASAN_OPTIONS=detect_leaks=1 \
+  timeout 10m "$T/ostest" tests/data/legacy-0.2.11.chunk > "$T/log.txt" 2>&1
 st=$?
-grep -E '^(== |  ok   |  FAIL |OK$|FAILED|[A-DUW]: opened|    \(|    [A-Za-z0-9_]+ host )|ERROR: |runtime error' "$T/log.txt" | tail -${TAIL:-120}
+grep -E '^(== |  ok   |  FAIL |  SKIP |OK$|FAILED|[A-DUW]: opened|    \(|    [A-Za-z0-9_]+ host )|ERROR: |runtime error' "$T/log.txt" | tail -${TAIL:-120}
 exit $st
