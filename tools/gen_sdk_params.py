@@ -27,6 +27,7 @@ APPENDED = [                     # (key, name, min, max, default, flags) appende
     ("kb_space", "Key Space", 0, 1, 0, 1 | 4096 | 512), ("kb_bksp", "Key Delete", 0, 1, 0, 1 | 4096 | 512),
     ("kb_shift", "Key Shift", 0, 1, 0, 1 | 4096 | 512), ("kb_cancel", "Key Cancel", 0, 1, 0, 1 | 4096 | 512),
     ("kb_save", "Key Save", 0, 1, 0, 1 | 4096 | 512),
+    ("arm_bounce", "Arm Bounce", 0, 1, 0, 4096 | 512),
 ]
 RANGE = {}
 # ranges that may differ from 0.2.11: readouts, tiles and momentary keys meant nothing in a project; bank_index went 0..31 -> 0..63
@@ -134,12 +135,13 @@ out += ["", "static const PSpec g_pspecs[] = {"] + rows + ["};",
         "static const int kFirstNewEngine = %d, kNumNewEngine = %d;   // engine keys appended since 0.2.11" % (NREL + NPOP, len(keys) - NREL),
         "static const int kFavourite = %d, kFavSave = %d, kFavDelete = %d, kFavSlots = 64;" % (idx["favourite"], idx["fav_save"], idx["fav_delete"]),
         "static const int kRandom = %d;" % LOCK.index("random_patch"),
+        "static const int kArmBounce = %d;" % LOCK.index("arm_bounce"),
         "static const int kRomBc = %d;             // B/C ROM: engine-owned (the loaded ROM)" % idx["rom_bc"],
         "static const int kFavName = %d, kKbOpen = %d, kKbFirst = %d, kKbCount = %d;" % (LOCK.index("fav_name"), LOCK.index("kb_open"),
                                                                                       LOCK.index("kb_1"), len(KB_CHARS) + 5),
         "static const char kKbChars[] = %s;   // the character keys from kKbFirst, then space, delete, shift, cancel, save" % json.dumps(KB_CHARS),
         "static const int kFavNameMax = 20;",
         "static const int kFirstAppended = %d;     // the front end's own parameters" % LOCK.index("random_patch"), ""]
-open(os.path.join(ROOT, "src", "params_gen.h"), "w").write("\n".join(out))
+open(os.path.join(ROOT, "src", "params_gen.h"), "w", newline="\n").write("\n".join(out))
 print("src/params_gen.h: %d params (%d released keys, ui_open, %d reserved, %d new engine keys, %d appended)" % (
     len(LOCK), NREL, len(popups) - 1, len(keys) - NREL, len(APPENDED)))

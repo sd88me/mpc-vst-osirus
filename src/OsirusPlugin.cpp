@@ -20,17 +20,28 @@
 // State: the engine's own "state" JSON is the truth; it travels as the MPC chunk's extra state, and nothing is written to the engine
 // while the MPC chunk restores parameter values. A project saved by the 1.x wrapper build stored only that JSON as its chunk: it is
 // still read (effSetChunk is wrapped below). The MPC hands the chunk over before the emulator has booted: the last state given is
-// kept and returned from a save until the engine is ready.
+// kept by the engine and returned from a save until it can be applied.
 
 #include "mpc_plugin.h"
+#include "MpcBounce.h"
 
 extern "C" {
 #include "engine.h"
 }
+void osirus_render_offline(void* instance, int16_t* output, int frames);
+void osirus_begin_offline_block(void* instance, double engineOffset, bool musical);
+void osirus_end_offline(void* instance);
+void osirus_offline_midi(void* instance, const uint8_t* midi, int size, double blockOffset);
+void osirus_song_pos(void* instance, double ppq, double bpm, int playing, int frames,
+                     double hostSampleRate, double engineOffset);
 #include "params_gen.h"
 
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <dirent.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -60,7 +71,13 @@ namespace {
 
 const int kEngineRate = 44100;
 const int kChunk = 128;
+const VstIntPtr kVstOfflineProcessLevel = 4;
 const int kStateMax = 8192;   // the engine's state is ~4.8 kB (header, the 512-byte single as hex, every parameter); the 1.x wrapper's buffer
+
+int64_t nowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 mpc::PluginInfo makeInfo()
 {
@@ -161,6 +178,7 @@ public:
     ~OsirusPlugin() override
     {
         quit_.store(true);
+        wakeWorker();
         if (worker_.joinable()) worker_.join();
         if (inst_) eng_->destroy(inst_);
         delete[] held_;
@@ -175,43 +193,63 @@ public:
         step_ = sampleRate > 1000 ? (double)kEngineRate / sampleRate : 1.0;
         frac_ = 0;
         have_ = 0;
+        srcPos_ = srcLen_ = 0;
     }
 
     void reset() override
     {
         store(kUiParam, 0.0f);
         notifyUi_.store(true);
+        wakeWorker();
     }
 
     // ---- audio ----------------------------------------------------------------------------------------------------------------
     void process(mpc::ProcessContext& ctx) override
     {
         if (!inst_) return;
+        const auto level = host_ ? host_(effect_, audioMasterGetCurrentProcessLevel, 0, 0, nullptr, 0.f) : -1;
+        const bool observe = level == 0 && bounce_.observing();
+        const bool burst = observe && bounce_.begin(bounceTime(), static_cast<int64_t>(1.e9 * ctx.numFrames * step_ / kEngineRate));
+        const bool offline = burst || level == kVstOfflineProcessLevel;
+        const auto render = offline ? &osirus_render_offline : eng_->render;
         float* L = ctx.outputs[0];
         float* R = ctx.numOutputs > 1 ? ctx.outputs[1] : nullptr;
         int frame = 0, mi = 0;
-        if (eng_->song_pos)   // MPC's tempo and position every block (Vavra's): the arpeggiator and synced effects follow it
-        {
-            const mpc::Transport& t = ctx.transport;
-            const bool ok = t.ppqValid && t.tempoValid && t.bpm > 0;
-            eng_->song_pos(inst_, ok ? t.ppqPos : -1.0, ok ? t.bpm : 0.0, t.playing ? 1 : 0, ctx.numFrames);
+        const mpc::Transport& t = ctx.transport;
+        const bool transportValid = t.ppqValid && t.tempoValid;
+        // At other host rates renderOut reads whole engine chunks into its interpolator.
+        // Subtract the frames still in it to locate the start of this host block.
+        const double engineOffset = frac_ - (srcLen_ - srcPos_) - have_;
+        if (offline) {
+            const bool musical = ctx.numMidiEvents != 0 ||
+                (t.playing && transportValid && t.ppqPos >= 0.0 && t.ppqPos < 1.0e9);
+            osirus_begin_offline_block(inst_, engineOffset, musical);
+        } else if (offline_) {
+            osirus_end_offline(inst_);
         }
+        offline_ = offline;
+        osirus_song_pos(inst_, t.ppqPos, t.bpm, t.playing && transportValid, ctx.numFrames,
+                        kEngineRate / step_, engineOffset);
         while (frame < ctx.numFrames)
         {
             while (mi < ctx.numMidiEvents && ctx.midi[mi].sampleOffset <= frame)
             {
                 const mpc::MidiEvent& e = ctx.midi[mi++];
-                eng_->midi(inst_, e.data, e.size);
+                if (offline)
+                    osirus_offline_midi(inst_, e.data, e.size, e.sampleOffset * step_);
+                else
+                    eng_->midi(inst_, e.data, e.size);
             }
             int end = ctx.numFrames;
             if (mi < ctx.numMidiEvents) end = std::min(std::max(ctx.midi[mi].sampleOffset, frame + 1), ctx.numFrames);
             while (frame < end)
             {
                 const int n = std::min(end - frame, kChunk);
-                renderOut(L + frame, R ? R + frame : nullptr, n);
+                renderOut(L + frame, R ? R + frame : nullptr, n, render);
                 frame += n;
             }
         }
+        if (observe) bounce_.end(bounceTime());
     }
 
     // ---- parameters -----------------------------------------------------------------------------------------------------------
@@ -221,6 +259,18 @@ public:
         if (t_pushing == index) return;          // the host echoing what the worker just told it
         const PSpec& s = g_pspecs[index];
         if (s.flags & (kUi | kReserved)) return;
+        handleParameterChange(index, plain, s);
+        if (!loading_.load()) wakeWorker();
+    }
+
+private:
+    void handleParameterChange(int index, float plain, const PSpec& s)
+    {
+        if (index == kArmBounce) {
+            if (!loading_.load() && plain >= 0.5f) bounce_.arm(nowMs());
+            else bounce_.cancel();
+            return;
+        }
         if (index == kFavSave || (s.flags & kLocal)) { if (!loading_.load()) localChanged(index, plain); return; }   // +FAV opens the naming keyboard
         if (index == kRomBc)                     // B/C ROM: what the loaded ROM is (the skin hides B/C-only panels on a Virus A); the
         {                                        // engine owns it, so a host write is undone on the next worker pass (no 300 ms hold)
@@ -306,6 +356,7 @@ public:
         sendValue(index, v);
     }
 
+public:
     bool formatValue(int index, float plain, std::string& out) override
     {
         (void)plain;
@@ -321,7 +372,7 @@ public:
     // ---- state ----------------------------------------------------------------------------------------------------------------
     void saveExtraState(std::vector<uint8_t>& out) override
     {
-        const std::string s = currentState();
+        const std::string s = engineState();
         out.assign(s.begin(), s.end());
     }
 
@@ -346,6 +397,24 @@ public:
     }
 
     std::atomic<bool> loading_{false};   // set around an MPC chunk load (wrapped effSetChunk)
+    MpcBounce bounce_;
+    bool offline_ = false;
+#ifdef OSIRUS_TEST
+    int64_t testBounceTime_ = 0;
+#endif
+    int64_t bounceTime() const
+    {
+#ifdef OSIRUS_TEST
+        if (testBounceTime_ != 0) return testBounceTime_;
+#endif
+        return nowNs();
+    }
+    void stopOffline()
+    {
+        if (!offline_) return;
+        osirus_end_offline(inst_);
+        offline_ = false;
+    }
 
     // ---- the naming keyboard (+FAV, as Vavra / Profit-5) ------------------------------------------------------------------------
     // +FAV: the engine takes the sound as it is now ("fav_begin"), the keyboard opens on its name (kb_open = 1, the skin shows it;
@@ -420,15 +489,25 @@ public:
     // test hooks
     bool dbgKbOpen() const { return kbOpen_.load(); }
     std::string dbgKbName() { std::lock_guard<std::mutex> g(kbMu_); return kbName_; }
-    void requestResync() { resync_.store(true); }
+    void requestResync()
+    {
+        resync_.store(true);
+        wakeWorker();
+    }
+
+    void wakeWorker()
+    {
+        if (workerWake_.exchange(1, std::memory_order_acq_rel) == -1)
+            syscall(SYS_futex, &workerWake_, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
 
 private:
     // 44.1 kHz engine -> host rate. At 44.1 kHz the engine renders straight into the output.
-    void renderOut(float* L, float* R, int n)
+    void renderOut(float* L, float* R, int n, decltype(mpc_engine_t::render) render)
     {
         if (std::fabs(step_ - 1.0) < 1e-9)
         {
-            eng_->render(inst_, pcm_, n);
+            render(inst_, pcm_, n);
             for (int i = 0; i < n; ++i)
             {
                 L[i] = pcm_[2 * i] * (1.0f / 32768.0f);
@@ -441,7 +520,7 @@ private:
             while (have_ < 2 || frac_ >= 1.0)   // keep two source frames: [0] at frac_ = 0, [1] at 1
             {
                 if (have_ >= 2) { src_[0] = src_[2]; src_[1] = src_[3]; --have_; frac_ -= 1.0; }
-                if (srcPos_ >= srcLen_) { eng_->render(inst_, pcm_, kChunk); srcPos_ = 0; srcLen_ = kChunk; }
+                if (srcPos_ >= srcLen_) { render(inst_, pcm_, kChunk); srcPos_ = 0; srcLen_ = kChunk; }
                 src_[have_ * 2] = pcm_[srcPos_ * 2] * (1.0f / 32768.0f);
                 src_[have_ * 2 + 1] = pcm_[srcPos_ * 2 + 1] * (1.0f / 32768.0f);
                 ++srcPos_;
@@ -476,27 +555,11 @@ private:
         return inst_ && engineGet("state", buf.data(), kStateMax) ? std::string(buf.data()) : std::string();
     }
 
-    // What a save stores: the engine's state once it has booted; before that the state the project gave us (it would otherwise lose
-    // the edited sound, which the engine only reports once it is running).
-    std::string currentState()
-    {
-        {
-            std::lock_guard<std::mutex> g(stateMu_);
-            if (!pendingState_.empty())
-            {
-                if (!engineReady()) return pendingState_;
-                pendingState_.clear();
-            }
-        }
-        return engineState();
-    }
-
     void applyState(const std::string& s)
     {
         if (!inst_ || !isState(s)) return;
         engineSet("state", s.c_str());
-        if (!engineReady()) { std::lock_guard<std::mutex> g(stateMu_); pendingState_ = s; }
-        resync_.store(true);
+        requestResync();
     }
 
     void sendValue(int index, float v)
@@ -531,21 +594,44 @@ private:
         t_pushing = -1;
     }
 
+    bool waitForWorker(int delayMs)
+    {
+        int idle = 0;
+        if (workerWake_.compare_exchange_strong(idle, -1, std::memory_order_acq_rel))
+        {
+            const timespec timeout{0, delayMs * 1000000L};
+            syscall(SYS_futex, &workerWake_, FUTEX_WAIT_PRIVATE, -1, &timeout, nullptr, 0);
+        }
+        return workerWake_.exchange(0, std::memory_order_acq_rel) == 1;
+    }
+
     void workerMain()
     {
+        pthread_setname_np(pthread_self(), "Osirus UI");
+        // Keep the fast cadence through the 300 ms parameter settle period.
+        constexpr int activeWindowMs = 350;
+        long long activeUntil = nowMs() + activeWindowMs;
+        auto lastTick = std::chrono::steady_clock::now();
         while (!quit_.load())
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            tickOnce(false);
+            const bool input = waitForWorker(nowMs() < activeUntil ? 10 : 50);
+            if (quit_.load()) break;
+            if (input) std::this_thread::sleep_until(lastTick + std::chrono::milliseconds(10));
+            if (quit_.load()) break;
+            const long long now = nowMs();
+            if (input) activeUntil = now + activeWindowMs;
+            if (tickOnce(false, now < activeUntil)) activeUntil = now + activeWindowMs;
+            lastTick = std::chrono::steady_clock::now();
         }
     }
 
     // One worker pass. force = the offline test: apply a pending parameter 0 now and read back everything.
-    void tickOnce(bool force)
+    bool tickOnce(bool force, bool active = true)
     {
-        if (!inst_) return;
+        if (!inst_) return false;
         const long long now = nowMs();
-        ++tick_;
+        bounce_.expire(now);
+        if (get(kArmBounce) >= 0.5f && !bounce_.isArmed()) pushValue(kArmBounce, 0.f);
         const long long p0 = pend0At_.load();
         if (p0 && (force || now - p0 >= 40))
         {
@@ -556,8 +642,9 @@ private:
             told_[0] = -1.0e9f;   // read back below
             hostMoved_[0].store(true);
         }
-        for (int i = 0; i < kNumParams; ++i)
-            if (release_[i].exchange(false)) { held_[i].store(false); pushValue(i, 0.0f); }
+        if (active)
+            for (int i = 0; i < kNumParams; ++i)
+                if (release_[i].exchange(false)) { held_[i].store(false); pushValue(i, 0.0f); }
         char buf0[32];
         {   // a favourite picked in the MPC's PRESET menu (not the re-pick that follows a project load: the project's sound wins)
             // As in 0.2.11, the current program is the engine's "favourite": the picked slot while it is the sound, else the first empty
@@ -582,9 +669,14 @@ private:
             pushValue(kFavName, (float)counter_);
             wantDisplay_ = true;
         }
-        if (force || tick_ % 25 == 0) refreshFavNames();   // +FAV / -FAV (or another instance) changed the list: new names in the PRESET menu
+        if (force || now >= nextFavRead_)
+        {
+            refreshFavNames();   // +FAV / -FAV (or another instance): new names in the PRESET menu
+            nextFavRead_ = now + 250;
+        }
         if (notifyUi_.exchange(false)) { t_pushing = kUiParam; notifyHostParameterChanged(kUiParam); t_pushing = -1; }
-        if (resync_.exchange(false))
+        const bool resync = resync_.exchange(false);
+        if (resync)
         {
             for (int i = 0; i < kNumParams; ++i) { told_[i].store(-1.0e9f); hostMoved_[i].store(true); }
             std::fill(textHash_.begin(), textHash_.end(), 0u);
@@ -593,49 +685,54 @@ private:
         // display_rev moves on anything that changes many values (sound, bank, state, PLAY target, the BANKS page): then every value and
         // tile is read back
         char buf[128];
-        bool full = force;
+        bool full = force || resync;
         if (engineGet("display_rev", buf, sizeof buf))
         {
             const uint32_t r = fnv(buf) | 1u;
             if (r != lastRev_) { lastRev_ = r; full = true; }
         }
         int changed = 0;
-        for (int i = 0; i < kNumParams; ++i)   // the engine's keys: the released ones and those appended after the favourite keys
+        if (active || full)
         {
-            const PSpec& s = g_pspecs[i];
-            if (s.flags & (kUi | kReserved | kLocal)) continue;
-            const bool moved = hostMoved_[i].exchange(false);
-            if (!(moved || full)) continue;
-            if (s.flags & kTile)
+            for (int i = 0; i < kNumParams; ++i)
             {
-                char k2[64];
-                std::snprintf(k2, sizeof k2, "%s_on", s.key);
-                const float on = engineGet(k2, buf, sizeof buf) && std::atoi(buf) ? 1.0f : 0.0f;
-                if (on < 0.5f) held_[i].store(false);   // dark: the host sends no 0 for a tile the engine turned off, so its next tap must fire
-                if (moved || on != told_[i]) { pushValue(i, on); if (!moved) ++changed; }
-                continue;
+                const PSpec& s = g_pspecs[i];
+                if (s.flags & (kUi | kReserved | kLocal)) continue;
+                const bool moved = hostMoved_[i].exchange(false);
+                if (!(moved || full)) continue;
+                if (s.flags & kTile)
+                {
+                    char k2[64];
+                    std::snprintf(k2, sizeof k2, "%s_on", s.key);
+                    const float on = engineGet(k2, buf, sizeof buf) && std::atoi(buf) ? 1.0f : 0.0f;
+                    if (on < 0.5f) held_[i].store(false);   // dark: the host sends no 0 for a tile the engine turned off, so its next tap must fire
+                    if (moved || on != told_[i]) { pushValue(i, on); if (!moved) ++changed; }
+                    continue;
+                }
+                if (!(s.flags & kPolled)) continue;
+                if (i == 0 && pend0At_.load()) { if (moved) hostMoved_[0].store(true); continue; }
+                // while the host is still moving it, don't send the engine's value back under the finger; read it back once it has rested
+                if (!force && now - hostAt_[i].load() < 300) { if (moved || full) hostMoved_[i].store(true); continue; }
+                if (!engineGet(s.key, buf, sizeof buf)) continue;
+                float v = (float)std::atof(buf);
+                if ((s.flags & kChoice) && !(buf[0] == '-' || (buf[0] >= '0' && buf[0] <= '9')))   // an option answered by its label (rom_bc: "Yes")
+                    for (int k = 0; k < s.nchoices; ++k)
+                        if (!std::strcmp(buf, s.choices[k])) { v = (float)k; break; }
+                v = std::min(std::max(v, s.min), s.max);
+                if (i == kRomBc)   // engine-owned: told when the engine's value changes (the ROM booted or switched), not on every re-read, so
+                {                  // a project's saved value stands until the engine says otherwise
+                    if (v != romBcSeen_ || romBcUndo_.exchange(false)) { romBcSeen_ = v; pushValue(i, v); }
+                    continue;
+                }
+                if (moved || v != told_[i]) { pushValue(i, v); if (!moved) ++changed; }
             }
-            if (!(s.flags & kPolled)) continue;
-            if (i == 0 && pend0At_.load()) { if (moved) hostMoved_[0].store(true); continue; }
-            // while the host is still moving it, don't send the engine's value back under the finger; read it back once it has rested
-            if (!force && now - hostAt_[i].load() < 300) { if (moved || full) hostMoved_[i].store(true); continue; }
-            if (!engineGet(s.key, buf, sizeof buf)) continue;
-            float v = (float)std::atof(buf);
-            if ((s.flags & kChoice) && !(buf[0] == '-' || (buf[0] >= '0' && buf[0] <= '9')))   // an option answered by its label (rom_bc: "Yes")
-                for (int k = 0; k < s.nchoices; ++k)
-                    if (!std::strcmp(buf, s.choices[k])) { v = (float)k; break; }
-            v = std::min(std::max(v, s.min), s.max);
-            if (i == kRomBc)   // engine-owned: told when the engine's value changes (the ROM booted or switched), not on every re-read, so
-            {                  // a project's saved value stands until the engine says otherwise
-                if (v != romBcSeen_ || romBcUndo_.exchange(false)) { romBcSeen_ = v; pushValue(i, v); }
-                continue;
-            }
-            if (moved || v != told_[i]) { pushValue(i, v); if (!moved) ++changed; }
         }
 
         // text readouts: every 100 ms; a changed text bumps the counter (the host re-reads text when the value moves)
         bool textChanged = false;
-        if (force || full || tick_ % 10 == 0)
+        if (full || now >= nextTextRead_)
+        {
+            nextTextRead_ = now + 100;
             for (int i = 0; i < kNumParams; ++i)
             {
                 const PSpec& s = g_pspecs[i];
@@ -648,6 +745,7 @@ private:
                 counter_ = (counter_ + 1) % 1024;
                 pushValue(i, (float)counter_);
             }
+        }
         // Many values at once or new text: one display update, at most every 100 ms. Never periodically: it re-lists programs and
         // closes the PRESET menu.
         if (textChanged || changed > 8) wantDisplay_ = true;
@@ -657,6 +755,7 @@ private:
             lastDisplay_ = now;
             requestDisplayUpdate();
         }
+        return full;
     }
 
     // ---- favourites: the engine's slots, named "fav_name:<n>" ("-" when empty), re-read when the list changes ("fav_gen").
@@ -698,6 +797,9 @@ private:
     std::string dataDir_;
     std::thread worker_;
     std::atomic<bool> quit_{false};
+    // Linux futex word: -1 while waiting, 0 when idle, 1 when signalled.
+    static_assert(std::atomic<int>::is_always_lock_free && sizeof(std::atomic<int>) == 4);
+    std::atomic<int> workerWake_{0};
     std::atomic<bool> resync_{true}, notifyUi_{false};
     std::atomic<long long> pend0At_{0};
     std::atomic<float> pend0Value_{0.0f};
@@ -713,8 +815,6 @@ private:
     std::atomic<float>* told_ = nullptr;       // the value the host was last told (or sent), per parameter
     std::vector<float> lastPos_;               // the host's last position, for settle()
     std::vector<uint32_t> textHash_;
-    std::mutex stateMu_;
-    std::string pendingState_;                 // a project's state given before the engine booted
     std::atomic<long long> ignoreProgUntil_{0};
     int lastProgram_ = 0;   // worker thread
     float romBcSeen_ = -1.0f;   // worker thread: the engine's rom_bc last read
@@ -727,7 +827,8 @@ private:
     int16_t pcm_[kChunk * 2] = {0};
     uint32_t lastRev_ = 0;
     int counter_ = 0;
-    long tick_ = 0;
+    long long nextFavRead_ = 0;
+    long long nextTextRead_ = 0;
     bool wantDisplay_ = false;
     long long lastDisplay_ = 0;
 };
@@ -735,28 +836,46 @@ private:
 // The same entry as MPC_PLUGIN_ENTRY, plus a wrapped effSetChunk: an "MPCP" chunk loads with engine writes held back (the engine
 // state in its extra part is the truth); a 1.x chunk (the engine's state JSON) goes to the engine as before.
 namespace {
-VstIntPtr (*g_origDispatcher)(AEffect*, VstInt32, VstInt32, VstIntPtr, void*, float) = nullptr;
-
 VstIntPtr osDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt)
 {
+    if (opcode == effStartProcess && e->object) static_cast<OsirusPlugin*>(e->object)->bounce_.start();
+    if (opcode == effStopProcess && e->object) {
+        auto* p = static_cast<OsirusPlugin*>(e->object);
+        p->bounce_.stop();
+        p->stopOffline();
+    }
+    if (opcode == effMainsChanged && value == 0 && e->object) {
+        auto* p = static_cast<OsirusPlugin*>(e->object);
+        if (p->offline_) {
+            p->bounce_.cancel();
+            p->stopOffline();
+        }
+    }
+    if (opcode == effSetBlockSize && value > 0 && e->object) static_cast<OsirusPlugin*>(e->object)->bounce_.setBlockSize();
     if (opcode == effSetChunk && e->object && ptr && value > 0)
     {
         OsirusPlugin* p = static_cast<OsirusPlugin*>(e->object);
+        p->bounce_.cancel();
         if (value >= 4 && std::memcmp(ptr, "MPCP", 4) == 0)
         {
             p->loading_.store(true);
-            const VstIntPtr r = g_origDispatcher(e, opcode, index, value, ptr, opt);
+            const VstIntPtr r = mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
             p->loading_.store(false);
             p->requestResync();
             return r;
         }
         return p->loadLegacy(static_cast<const char*>(ptr), (size_t)value) ? 1 : 0;
     }
-    return g_origDispatcher(e, opcode, index, value, ptr, opt);
+    const VstIntPtr result = mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
+    if (opcode == effSetProgram && e->object)
+        static_cast<OsirusPlugin*>(e->object)->wakeWorker();
+    return result;
 }
 } // namespace
 
 #ifdef OSIRUS_TEST   // offline test hooks (tests/host_test.cpp); absent from the release build
+extern "C" MPC_EXPORT void os_dbg_bounce_time(AEffect* e, int64_t time) { static_cast<OsirusPlugin*>(e->object)->testBounceTime_ = time; }
+extern "C" MPC_EXPORT bool os_dbg_offline(AEffect* e) { return static_cast<OsirusPlugin*>(e->object)->offline_; }
 extern "C" MPC_EXPORT void os_dbg_tick(AEffect* e) { static_cast<OsirusPlugin*>(e->object)->dbgTick(); }
 extern "C" MPC_EXPORT int os_dbg_ready(AEffect* e) { return static_cast<OsirusPlugin*>(e->object)->dbgReady() ? 1 : 0; }
 extern "C" MPC_EXPORT int os_dbg_engine(AEffect* e, const char* key, char* out, int n)
@@ -772,7 +891,6 @@ extern "C" MPC_EXPORT AEffect* VSTPluginMain(audioMasterCallback host)
 {
     if (host != nullptr && host(nullptr, audioMasterVersion, 0, 0, nullptr, 0.0f) == 0) return nullptr;   // host is VST1 only
     AEffect* e = mpc::detail::createEffect(new OsirusPlugin(), host);
-    if (e && !g_origDispatcher) g_origDispatcher = e->dispatcher;
     if (e) e->dispatcher = osDispatcher;
     return e;
 }

@@ -1,64 +1,196 @@
-// Soak test: changes patches the way a player browsing sounds does, with a chord held, in real time, and prints the engine's own counters
-// every few seconds so a slow growth (CPU, memory, threads, dropouts) shows.
-// usage: osirus_soak <data dir with roms/> [minutes] [seconds per patch]
+// Run the engine at the MPC's audio cadence and measure CPU, note onset and audio delivery.
 extern "C" {
 #include "engine.h"
 }
+
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <dirent.h>
+#include <ctime>
 #include <string>
 #include <thread>
+#include <vector>
 #include <unistd.h>
 
-static std::string get(const mpc_engine_t *e, void *i, const char *k) {
-    char b[8192] = {0};
-    if (e->get_param(i, k, b, sizeof b) <= 0) return "";
-    return b;
-}
-static long rss_kb() { long a = 0, r = 0; FILE *f = fopen("/proc/self/statm", "r"); if (f) { if (fscanf(f, "%ld %ld", &a, &r) != 2) r = 0; fclose(f); } return r * (sysconf(_SC_PAGESIZE) / 1024); }
-static int nthreads() { int n = 0; if (DIR *d = opendir("/proc/self/task")) { while (dirent *x = readdir(d)) if (x->d_name[0] != '.') n++; closedir(d); } return n; }
+namespace {
 
-int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s <data dir> [minutes] [seconds per patch]\n", argv[0]); return 2; }
-    const double minutes = argc > 2 ? atof(argv[2]) : 5, per_patch = argc > 3 ? atof(argv[3]) : 1.0;
-    const int cc7 = argc > 4 ? atoi(argv[4]) : -1, vel = argc > 5 ? atoi(argv[5]) : 120;
-    double sumsq = 0; long nsq = 0;   /* optional channel volume, to see where the Virus clips */
-    long clipped = 0, loud = 0;
-    const mpc_engine_t *e = mpc_engine();
-    void *i = e->create(argv[1]);
-    for (int w = 0; get(e, i, "is_loading") == "1" && w < 600; w++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    printf("%s, status \"%s\"\n", get(e, i, "rom_name").c_str(), get(e, i, "loading_status").c_str());
-    const int presets = atoi(get(e, i, "preset_count").c_str());
-    int16_t buf[256];
-    if (cc7 >= 0) { uint8_t m[3] = {0xB0, 7, (uint8_t)cc7}; e->midi(i, m, 3); }
-    const int chord[6] = {48, 55, 60, 64, 67, 72};
-    auto t0 = std::chrono::steady_clock::now();
-    long blocks = 0, next_report = 0, patch = 0, nextpatch = 0;
-    const long total = (long)(minutes * 60 * 44100 / 128), per = (long)(per_patch * 44100 / 128);
-    printf("%d presets, %.1f min, patch every %.1f s\n", presets, minutes, per_patch);
-    printf("  min   rss_kb thr patch  %s\n", "stats / debug");
-    for (; blocks < total; blocks++) {
-        if (blocks >= nextpatch) {
-            for (int n : chord) { uint8_t m[3] = {0x80, (uint8_t)n, 0}; e->midi(i, m, 3); }
-            patch++;
-            e->set_param(i, "preset", std::to_string((patch * 7) % (presets > 0 ? presets : 128)).c_str());
-            for (int n : chord) { uint8_t m[3] = {0x90, (uint8_t)n, (uint8_t)vel}; e->midi(i, m, 3); }
-            nextpatch = blocks + per;
+using Clock = std::chrono::steady_clock;
+constexpr int sampleRate = 44100;
+constexpr int frames = 128;
+constexpr std::array<int, 6> chord{48, 55, 60, 64, 67, 72};
+
+std::string get(const mpc_engine_t& engine, void* instance, const char* key)
+{
+    char buf[512]{};
+    return engine.get_param(instance, key, buf, sizeof buf) > 0 ? buf : "";
+}
+
+double cpuTime(clockid_t clock)
+{
+    timespec t{};
+    clock_gettime(clock, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+struct Instance {
+    void* handle = nullptr;
+    int presets = 0;
+    long firstAudio = -1;
+    double sumSquares = 0;
+    long clipped = 0;
+    long loud = 0;
+    int dsp = 0;
+    int emu = 0;
+    int cpuReadings = 0;
+};
+
+void notes(const mpc_engine_t& engine, void* instance, uint8_t status, uint8_t velocity)
+{
+    for (uint8_t note : chord) {
+        const uint8_t message[]{status, note, velocity};
+        engine.midi(instance, message, sizeof message);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <data dir> [minutes] [seconds per patch] [CC7] [velocity] [instances] [patches|held|idle|paused] [block period multiplier]\n", argv[0]);
+        return 2;
+    }
+    const double minutes = argc > 2 ? atof(argv[2]) : 5.0;
+    const double patchInterval = argc > 3 ? atof(argv[3]) : 1.0;
+    const int cc7 = argc > 4 ? atoi(argv[4]) : -1;
+    const int velocity = argc > 5 ? atoi(argv[5]) : 120;
+    const int count = argc > 6 ? atoi(argv[6]) : 1;
+    const std::string scenario = argc > 7 ? argv[7] : "patches";
+    const double blockPace = argc > 8 ? std::strtod(argv[8], nullptr) : 1.0;
+    const bool paused = scenario == "paused";
+    if (!std::isfinite(minutes) || !std::isfinite(patchInterval) || minutes <= 0 || patchInterval <= 0 ||
+        !std::isfinite(blockPace) || blockPace < 1.0 || blockPace > 60.0 ||
+        count < 1 || count > 2 || cc7 < -1 || cc7 > 127 || velocity < 1 || velocity > 127 ||
+        (scenario != "patches" && scenario != "held" && scenario != "idle" && !paused)) {
+        fprintf(stderr, "invalid benchmark arguments\n");
+        return 2;
+    }
+
+    const auto& engine = *mpc_engine();
+    std::vector<Instance> instances(count);
+    for (auto& instance : instances) {
+        instance.handle = engine.create(argv[1]);
+        if (instance.handle) {
+            for (int attempt = 0; attempt < 600 && get(engine, instance.handle, "is_loading") == "1"; ++attempt)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            instance.presets = atoi(get(engine, instance.handle, "preset_count").c_str());
         }
-        e->render(i, buf, 128);
-        for (int k = 0; k < 256; k += 2) { const int v = buf[k] < 0 ? -buf[k] : buf[k]; sumsq += (double)v * v; nsq++; if (v >= 22900) clipped++; if (v >= 16000) loud++; }
-        std::this_thread::sleep_until(t0 + std::chrono::microseconds((long)((blocks + 1) * 128 * 1e6 / 44100)));
-        if (blocks >= next_report) {
-            printf("%5.1f %8ld %3d %5ld  %s | %s\n", blocks * 128 / 44100.0 / 60, rss_kb(), nthreads(), patch, get(e, i, "engine_stats").c_str(), get(e, i, "debug_info").c_str());
-            fflush(stdout);
-            next_report = blocks + (long)(15 * 44100 / 128);
+        if (instance.presets <= 0) {
+            fprintf(stderr, "engine could not start: %s\n", instance.handle ? get(engine, instance.handle, "loading_status").c_str() : "create failed");
+            for (auto& created : instances)
+                if (created.handle) engine.destroy(created.handle);
+            return 1;
+        }
+        if (cc7 >= 0) {
+            const uint8_t message[]{0xB0, 7, static_cast<uint8_t>(cc7)};
+            engine.midi(instance.handle, message, sizeof message);
         }
     }
-    printf("RESULT cc7=%d vel=%d clipped_samples=%ld loud_samples=%ld rms=%.1f\n", cc7, vel, clipped, loud, nsq ? sqrt(sumsq / nsq) : 0.0);
-    e->destroy(i);
+
+    printf("READY pid=%ld model=%s scenario=%s instances=%d minutes=%.2f\n",
+           static_cast<long>(getpid()), get(engine, instances[0].handle, "rom_name").c_str(), scenario.c_str(), count, minutes);
+    fflush(stdout);
+    const auto period = std::chrono::duration<double>(blockPace * frames / sampleRate);
+    const long warmup = static_cast<long>(2.0 * sampleRate / frames);
+    const long total = std::max(1L, static_cast<long>(minutes * 60 * sampleRate / frames));
+    const long perPatch = std::max(1L, static_cast<long>(patchInterval * sampleRate / frames));
+    const long reportInterval = static_cast<long>(2.0 * sampleRate / frames);
+    const auto start = Clock::now();
+    double processStart = 0;
+    double hostStart = 0;
+    double measuredSeconds = 0;
+    int patch = 0;
+    int16_t samples[frames * 2];
+    std::vector<double> renderTimes;
+    renderTimes.reserve(total);
+
+    for (long block = -warmup; block < total; ++block) {
+        if (block == 0) {
+            for (const auto& instance : instances) get(engine, instance.handle, "prof_reset");
+            processStart = cpuTime(CLOCK_PROCESS_CPUTIME_ID);
+            hostStart = cpuTime(CLOCK_THREAD_CPUTIME_ID);
+            if (paused) {
+                const auto pauseStart = Clock::now();
+                std::this_thread::sleep_for(period * total);
+                measuredSeconds = std::chrono::duration<double>(Clock::now() - pauseStart).count();
+                break;
+            }
+        }
+        if (block >= 0 && (scenario == "patches" ? block % perPatch == 0 : scenario == "held" && block == 0)) {
+            for (const auto& instance : instances) {
+                if (patch != 0) {
+                    notes(engine, instance.handle, 0x80, 0);
+                    engine.set_param(instance.handle, "preset", std::to_string(patch * 7 % instance.presets).c_str());
+                }
+                notes(engine, instance.handle, 0x90, velocity);
+            }
+            ++patch;
+        }
+        double elapsed = 0;
+        for (auto& instance : instances) {
+            const auto before = Clock::now();
+            engine.render(instance.handle, samples, frames);
+            elapsed += std::chrono::duration<double, std::micro>(Clock::now() - before).count();
+            if (block < 0) continue;
+            for (int f = 0; f < frames; ++f) {
+                const int level = std::max(abs(samples[2 * f]), abs(samples[2 * f + 1]));
+                if (level > 128 && instance.firstAudio < 0) instance.firstAudio = block * frames + f;
+                instance.sumSquares += double(level) * level;
+                if (level >= 22900) ++instance.clipped;
+                if (level >= 16000) ++instance.loud;
+            }
+        }
+        if (block >= 0) renderTimes.push_back(elapsed);
+
+        std::this_thread::sleep_until(start + period * (block + warmup + 1));
+        if (block >= reportInterval && block % reportInterval == 0) {
+            for (auto& instance : instances) {
+                int dsp = 0, emu = 0;
+                const auto cpu = get(engine, instance.handle, "cpu_profile");
+                if (sscanf(cpu.c_str(), "dsp_cpu=%d emu_cpu=%d", &dsp, &emu) == 2) {
+                    instance.dsp += dsp;
+                    instance.emu += emu;
+                    ++instance.cpuReadings;
+                }
+            }
+        }
+        if (block == total - 1) measuredSeconds = std::chrono::duration<double>(Clock::now() - start).count() - warmup * period.count();
+    }
+
+    const auto hostCpu = 100 * (cpuTime(CLOCK_THREAD_CPUTIME_ID) - hostStart) / measuredSeconds;
+    const auto processCpu = 100 * (cpuTime(CLOCK_PROCESS_CPUTIME_ID) - processStart) / measuredSeconds;
+    std::sort(renderTimes.begin(), renderTimes.end());
+    printf("RESULT process_cpu=%.2f driver_cpu=%.2f", processCpu, hostCpu);
+    if (!renderTimes.empty())
+        printf(" render_p99_us=%.2f render_max_us=%.2f", renderTimes[(renderTimes.size() - 1) * 99 / 100], renderTimes.back());
+    putchar('\n');
+    for (size_t index = 0; index < instances.size(); ++index) {
+        const auto& instance = instances[index];
+        const auto debug = get(engine, instance.handle, "debug_info");
+        const auto ui = get(engine, instance.handle, "engine_stats");
+        printf("INSTANCE %zu onset_ms=%.2f rms=%.1f clipped_samples=%ld loud_samples=%ld %s | %s",
+               index + 1, instance.firstAudio < 0 ? -1.0 : 1000.0 * instance.firstAudio / sampleRate,
+               sqrt(instance.sumSquares / (total * frames)), instance.clipped, instance.loud,
+               debug.c_str(), ui.c_str());
+        if (instance.cpuReadings) {
+            printf(" | dsp_cpu=%.1f emu_cpu=%.1f", double(instance.dsp) / instance.cpuReadings,
+                   double(instance.emu) / instance.cpuReadings);
+        }
+        putchar('\n');
+    }
+    for (const auto& instance : instances) engine.destroy(instance.handle);
     return 0;
 }
