@@ -22,6 +22,21 @@ constexpr uint32_t g_sysexPresetFooterSize = 2;	// checksum, f7
 
 constexpr uint32_t g_singleRamBankCount = 2;
 
+// Page B: where a patch keeps Arp Mode, and the parameter the A, B and C take it as. The TI takes it as 15
+constexpr uint8_t g_arpMode = 1;
+constexpr uint8_t g_arpModeParamTI = 15;
+
+// Virus TI, page D: Switches/EQ Enable, Arpeggiator Enable, Delay Enable, Reverb Enable
+constexpr uint8_t g_eqEnableTI = 0x19;
+constexpr uint8_t g_arpEnableTI = 0x1a;
+constexpr uint8_t g_reverbEnableTI = 0x1c;
+
+// Up to Chord. Arp>Matrix (7, TI) modulates instead of playing notes, the firmware keeps playing that
+static bool playsNotes(const uint32_t _arpMode)
+{
+	return _arpMode >= 1 && _arpMode <= 6;
+}
+
 const std::set<uint8_t> g_pageA = {0x05, 0x0A, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
                                    0x1E, 0x1F, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D,
                                    0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D,
@@ -99,7 +114,7 @@ Microcontroller::Microcontroller(DspSingle& _dsp, const ROMFile& _romFile, bool 
 		}
 	}
 
-	m_pendingSysexInput.reserve(64);
+	m_pendingInput.reserve(64);
 }
 
 void Microcontroller::sendInitControlCommands(uint8_t _masterVolume)
@@ -139,8 +154,8 @@ void Microcontroller::sendInitControlCommands(uint8_t _masterVolume)
 			0xF00020, 0x330110, 0x734034, 0x7fF77f, // Logo Groove = $7f
 			0xF00020, 0x330110, 0x734035, 0x40F740, // Random Patch Generator Depth = $40
 			0xF00020, 0x330110, 0x734036, 0x0CF70C, // Random Patch Generator Amount = $54
-			0xF00020, 0x330110, 0x73403B, 0x01F701, // USB Output Midi Data Cable Number = 1
-			0xF00020, 0x330110, 0x73403C, 0x01F701, // USB Output Panel Data Cable Number = 1
+			0xF00020, 0x330110, 0x73403B, USB_CABLE_MIDI_DATA << 16 | 0xF700 | USB_CABLE_MIDI_DATA,		// USB Output Midi Data Cable Number
+			0xF00020, 0x330110, 0x73403C, USB_CABLE_PANEL_DATA << 16 | 0xF700 | USB_CABLE_PANEL_DATA,	// USB Output Panel Data Cable Number
 			0xF00020, 0x330110, 0x73403E, 0x40F740, // Keyboard Param Velocity Curve = $40
 			0xF00020, 0x330110, 0x734040, 0x01F701, // Keyboard Param Local On = On
 			0xF00020, 0x330110, 0x734041, 0x00F700, // Keyboard Param Channel Mode = 0
@@ -176,6 +191,11 @@ void Microcontroller::sendInitControlCommands(uint8_t _masterVolume)
 		};
 
 		m_hdi08.writeRX(initCodeDS);
+
+		// The init code switches EQ, Arpeggiator, Delay and Reverb on. Known as global settings, the editor shows them
+		// and a state saves them
+		for(auto param = g_eqEnableTI; param <= g_reverbEnableTI; ++param)
+			m_globalSettings[param] = 1;
 
 #if 0
 		constexpr uint8_t prts = 0x4f;
@@ -253,7 +273,7 @@ void Microcontroller::writeHostBitsWithWait(const uint8_t flag0, const uint8_t f
 
 bool Microcontroller::sendPreset(const uint8_t program, const TPreset& preset, const bool isMulti)
 {
-	if(!isMulti && !isValid(preset))
+	if(!isMulti && !isValid(preset, false))
 		return false;
 
 	std::lock_guard lock(m_mutex);
@@ -294,6 +314,8 @@ bool Microcontroller::sendPreset(const uint8_t program, const TPreset& preset, c
 
 	if(m_loadingState || waitingForPresetReceiveConfirmation())
 	{
+		LOG("Preset queued: " << (isMulti ? "Multi" : "Single") << " program " << static_cast<int>(program) << " (loading=" << m_loadingState << " waitingConfirm=" << waitingForPresetReceiveConfirmation() << " queueSize=" << m_pendingPresetWrites.size() << ")");
+
 		// if we write a multi or a multi mode single, remove a pending single for single mode
 		// If we write a single-mode single, remove all multi-related pending writes
 		const auto multiRelated = isMulti || program != SINGLE;
@@ -319,7 +341,7 @@ bool Microcontroller::sendPreset(const uint8_t program, const TPreset& preset, c
 				++it;
 		}
 
-		m_pendingPresetWrites.emplace_back(SPendingPresetWrite{program, isMulti, preset});
+		m_pendingPresetWrites.emplace_back(SPendingPresetWrite{program, isMulti});
 
 		return true;
 	}
@@ -332,7 +354,19 @@ bool Microcontroller::sendPreset(const uint8_t program, const TPreset& preset, c
 	buf[1] = buf[1] | (program << 8);
 	m_hdi08.writeRX(buf, 2);
 
-	m_hdi08.writeRX(presetToDSPWords(preset, isMulti));
+	if(isMulti || !m_cppArpeggiator)
+	{
+		m_hdi08.writeRX(presetToDSPWords(preset, isMulti));
+	}
+	else
+	{
+		// The C++ arpeggiator plays the patch's arpeggio, the firmware must not
+		auto single = preset;
+		single[128 + g_arpMode] = firmwareArpMode(PAGE_B, g_arpMode, single[128 + g_arpMode]);
+		if(m_rom.isTIFamily())
+			single[128 + g_arpModeParamTI] = firmwareArpMode(PAGE_B, g_arpModeParamTI, single[128 + g_arpModeParamTI]);
+		m_hdi08.writeRX(presetToDSPWords(single, false));
+	}
 
 	LOG("Send to DSP: " << (isMulti ? "Multi" : "Single") << " to program " << static_cast<int>(program));
 
@@ -352,6 +386,11 @@ void Microcontroller::sendControlCommand(const ControlCommand _command, const ui
 
 void Microcontroller::setSamplerate(const float _samplerate)
 {
+	// The TI's command. The A, B and C run at the fixed 46875 Hz of their crystal and take it as a page D change of the
+	// single, after which the single in the DSP no longer plays a note until one of its parameters changes
+	if(!m_rom.isTIFamily())
+		return;
+
 	const auto sr = static_cast<int>(std::floor(_samplerate + 0.5f));
 	
 	/*
@@ -398,11 +437,80 @@ bool Microcontroller::isPolyPressureForPageBEnabled() const
 	return m_globalSettings[MIDI_CONTROL_HIGH_PAGE] == 1;
 }
 
+void Microcontroller::useCppArpeggiator()
+{
+	std::lock_guard lock(m_mutex);
+
+	if(m_cppArpeggiator)
+		return;
+
+	m_cppArpeggiator = true;
+
+	// The patches that are loaded already play their arpeggiator until it is switched off, see send()
+	const auto param = m_rom.isTIFamily() ? g_arpModeParamTI : g_arpMode;
+	send(PAGE_B, SINGLE, param, m_singleEditBuffer[128 + g_arpMode]);
+	for(uint8_t p=0; p<getPartCount(); ++p)
+		send(PAGE_B, p, param, m_singleEditBuffers[p][128 + g_arpMode]);
+}
+
+uint8_t Microcontroller::firmwareArpMode(const Page _page, const uint8_t _param, const uint8_t _value) const
+{
+	if(!m_cppArpeggiator || _page != PAGE_B || (_param != g_arpMode && (_param != g_arpModeParamTI || !m_rom.isTIFamily())))
+		return _value;
+
+	return playsNotes(_value) ? 0 : _value;
+}
+
+void Microcontroller::getArpeggiatorSingles(std::array<const TPreset*, 16>& _singles) const
+{
+	std::lock_guard lock(m_mutex);
+
+	_singles.fill(nullptr);
+
+	// The TI's firmware plays no arpeggio with the switch off
+	if(m_rom.isTIFamily() && m_globalSettings[g_arpEnableTI] == 0)
+		return;
+
+	if(m_globalSettings[PLAY_MODE] == PlayModeSingle)
+	{
+		const auto channel = m_globalSettings[GLOBAL_CHANNEL];
+		if(channel < _singles.size())
+			_singles[channel] = &m_singleEditBuffer;
+		return;
+	}
+
+	// Several parts can listen on one channel, but there is only one arpeggio per channel: the parts share it
+	for(uint8_t p=0; p<getPartCount(); ++p)
+	{
+		if(!(m_multiEditBuffer[MD_PART_STATE + p] & (1 << MD_PART_ENABLE)))
+			continue;
+
+		const auto channel = getPartMidiChannel(p);
+		if(channel >= _singles.size())
+			continue;
+
+		auto& single = _singles[channel];
+		if(!single || ((*single)[128 + g_arpMode] == 0 && m_singleEditBuffers[p][128 + g_arpMode] != 0))
+			single = &m_singleEditBuffers[p];
+	}
+}
+
+bool Microcontroller::isMultiPartParameter(const uint8_t _param)
+{
+	return (_param >= PART_BANK_SELECT && _param <= PART_OUTPUT_SELECT) || (_param >= PART_ENABLE && _param <= PART_PROG_CHANGE_ENABLE);
+}
+
 bool Microcontroller::send(const Page _page, const uint8_t _part, const uint8_t _param, const uint8_t _value)
 {
 	std::lock_guard lock(m_mutex);
 
-	if(_page == globalSettingsPage())
+	// On the ABC family the global settings page is also the multi page, so it carries the per-part multi
+	// parameters as well. These are addressed by part and are not single global values: deduplicating them
+	// against m_globalSettings drops a write for one part just because another part already holds that value,
+	// and would also report them back as globals of part 0.
+	const auto isGlobalSetting = _page == globalSettingsPage() && !(_page == PAGE_C && isMultiPartParameter(_param));
+
+	if(isGlobalSetting)
 	{
 		if(m_globalSettings[_param] == _value)
 			return true;
@@ -413,7 +521,7 @@ bool Microcontroller::send(const Page _page, const uint8_t _part, const uint8_t 
 
 	TWord buf[] = {0xf4f400, 0x0};
 	buf[0] = buf[0] | _page;
-	buf[1] = (_part << 16) | (_param << 8) | _value;
+	buf[1] = (_part << 16) | (_param << 8) | firmwareArpMode(_page, _param, _value);
 	m_hdi08.writeRX(buf, 2);
 
 //	LOG("Send command, page " << (int)_page << ", part " << (int)_part << ", param " << (int)_param << ", value " << (int)_value);
@@ -421,7 +529,44 @@ bool Microcontroller::send(const Page _page, const uint8_t _part, const uint8_t 
 	return true;
 }
 
+bool Microcontroller::sendParameterChange(const Page _page, const uint8_t _part, const uint8_t _param, const uint8_t _value)
+{
+	// The TI's USB controller passes a parameter change to the OS as the SysEx it is, which the OS parses itself and
+	// takes as an edit of the host's. Sent as a command (send()), the OS takes it as an edit on its front panel and
+	// reports it on the panel cable, as SysEx where the page has no controllers (EMU-271). In the MIDI queue it also
+	// keeps its place between the notes
+	std::lock_guard lock(m_mutex);
+
+	SMidiEvent ev(MidiEventSource::Internal);
+	ev.sysex = {M_STARTOFSYSEX, 0x00, 0x20, 0x33, 0x01, OMNI_DEVICE_ID, static_cast<uint8_t>(_page), _part, _param, firmwareArpMode(_page, _param, _value), M_ENDOFSYSEX};
+
+	for (auto& midiQueue : m_midiQueues)
+		midiQueue.add(ev);
+
+	return true;
+}
+
 bool Microcontroller::sendMIDI(const SMidiEvent& _ev, FrontpanelState* _fpState/* = nullptr*/)
+{
+	// the audio thread sends MIDI, the DSP thread writes the edit buffers in process()
+	std::lock_guard lock(m_mutex);
+
+	// The DSP loses a parameter change that reaches it while it still takes a preset, and the preset it sends back
+	// replaces the edit buffer without it. So channel messages wait until the DSP confirmed the preset, in the
+	// order they arrived, like everything behind them (BUG-10425)
+	if(_ev.source != MidiEventSource::Internal && (_ev.a & 0xf0) != 0xf0)
+	{
+		if(!m_pendingInput.empty() || presetWriteInProgress())
+		{
+			m_pendingInput.push_back({_ev, _fpState});
+			return true;
+		}
+	}
+
+	return processMIDI(_ev, _fpState);
+}
+
+bool Microcontroller::processMIDI(const SMidiEvent& _ev, FrontpanelState* _fpState)
 {
 	const uint8_t channel = _ev.a & 0x0f;
 	const uint8_t status = _ev.a & 0xf0;
@@ -484,8 +629,19 @@ bool Microcontroller::sendMIDI(const SMidiEvent& _ev, FrontpanelState* _fpState/
 		break;
 	}
 
+	// Page B by poly pressure: Arp Mode reaches the firmware switched off when the C++ arpeggiator plays it
+	const auto* ev = &_ev;
+	SMidiEvent arpOff;
+
+	if(status == M_POLYPRESSURE && isPolyPressureForPageBEnabled() && firmwareArpMode(PAGE_B, _ev.b, _ev.c) != _ev.c)
+	{
+		arpOff = _ev;
+		arpOff.c = 0;
+		ev = &arpOff;
+	}
+
 	for (auto& midiQueue : m_midiQueues)
-		midiQueue.add(_ev);
+		midiQueue.add(*ev);
 
 	if(status < 0xf0 && _fpState)
 	{
@@ -503,6 +659,8 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 {
 	if (_data.size() < 7)
 		return true;	// invalid sysex or not directed to us
+
+	std::lock_guard lock(m_mutex);
 
 	const auto manufacturerA = _data[1];
 	const auto manufacturerB = _data[2];
@@ -533,39 +691,15 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 
 	auto buildPresetResponse = [&](const uint8_t _type, const BankNumber _bank, const uint8_t _program, const TPreset& _dump)
 	{
-		if(!isValid(_dump))
+		if(!isValid(_dump, _type == DUMP_MULTI))
 			return;
 
 		SMidiEvent ev(MidiEventSource::Device);
 
-		auto& response = ev.sysex;
-
-		buildResponseHeader(ev);
-
-		response.push_back(_type);
-		response.push_back(toMidiByte(_bank));
-		response.push_back(_program);
-
-		const auto size = _type == DUMP_SINGLE ? m_rom.getSinglePresetSize() : m_rom.getMultiPresetSize();
-
-		const auto modelABCsize = ROMFile::getSinglePresetSize(DeviceModel::ABC);
-
-		for(size_t i=0; i<modelABCsize; ++i)
-			response.push_back(_dump[i]);
-
-		// checksum for ABC models comes after 256 bytes of preset data
-		response.push_back(calcChecksum(response));
-
-		if (size > modelABCsize)
-		{
-			for (size_t i = modelABCsize; i < size; ++i)
-				response.push_back(_dump[i]);
-
-			// Second checksum for D model: That checksum is to be calculated over the whole preset data, including the ABC checksum
-			response.push_back(calcChecksum(response));
-		}
-
-		response.push_back(M_ENDOFSYSEX);
+		if (_type == DUMP_SINGLE)
+			ev.sysex = createSingleDump(m_rom, _bank, _program, _dump, deviceId);
+		else
+			ev.sysex = createMultiDump(m_rom, _bank, _program, _dump, deviceId);
 
 		_responses.emplace_back(std::move(ev));
 	};
@@ -679,14 +813,24 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 		const uint8_t channel = _part == SINGLE ? 0 : _part;
 
 		for (const auto cc : g_pageA)	 _responses.emplace_back(MidiEventSource::Device, M_CONTROLCHANGE + channel, cc, single[cc], 0);
-		for (const auto cc : g_pageB)	 _responses.emplace_back(MidiEventSource::Device, M_POLYPRESSURE, cc, single[cc + 128], 0);
+		for (const auto cc : g_pageB)	 _responses.emplace_back(MidiEventSource::Device, M_POLYPRESSURE + channel, cc, single[cc + 128], 0);
 	};
 
 	auto enqueue = [&]
 	{
-		m_pendingSysexInput.emplace_back(_source, _data);
+		SMidiEvent ev(_source);
+		ev.sysex = _data;
+		m_pendingInput.push_back({std::move(ev), nullptr});
 		return false;
 	};
+
+	// Requests wait for pending preset writes and are answered later via MIDI. getState() cannot wait, it needs the
+	// answer now and a host may save before any audio ran. The edit buffers already hold what is being written
+	const bool canWait = _source != MidiEventSource::Internal;
+
+	// nothing overtakes MIDI that waits already
+	if(canWait && !m_pendingInput.empty())
+		return enqueue();
 
 	switch (cmd)
 	{
@@ -723,7 +867,7 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 		case REQUEST_SINGLE:
 			{
 				const auto bank = fromMidiByte(_data[7]);
-				if(!m_pendingPresetWrites.empty() || bank == BankNumber::EditBuffer && waitingForPresetReceiveConfirmation())
+				if(canWait && (!m_pendingPresetWrites.empty() || bank == BankNumber::EditBuffer && waitingForPresetReceiveConfirmation()))
 					return enqueue();
 				const uint8_t program = _data[8];
 				LOG("Request Single, Bank " << (int)toMidiByte(bank) << ", program " << (int)program);
@@ -733,7 +877,7 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 		case REQUEST_MULTI:
 			{
 				const auto bank = fromMidiByte(_data[7]);
-				if(!m_pendingPresetWrites.empty() || bank == BankNumber::EditBuffer && waitingForPresetReceiveConfirmation())
+				if(canWait && (!m_pendingPresetWrites.empty() || bank == BankNumber::EditBuffer && waitingForPresetReceiveConfirmation()))
 					return enqueue();
 				const uint8_t program = _data[8];
 				LOG("Request Multi, Bank " << (int)bank << ", program " << (int)program);
@@ -763,12 +907,12 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 			buildGlobalResponses();
 			break;
 		case REQUEST_TOTAL:
-			if(!m_pendingPresetWrites.empty() || waitingForPresetReceiveConfirmation())
+			if(canWait && (!m_pendingPresetWrites.empty() || waitingForPresetReceiveConfirmation()))
 				return enqueue();
 			buildTotalResponse();
 			break;
 		case REQUEST_ARRANGEMENT:
-			if(!m_pendingPresetWrites.empty() || waitingForPresetReceiveConfirmation())
+			if(canWait && (!m_pendingPresetWrites.empty() || waitingForPresetReceiveConfirmation()))
 				return enqueue();
 			buildArrangementResponse();
 			break;
@@ -779,6 +923,10 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 		case PAGE_C:
 		case PAGE_D:
 			{
+				// a parameter change waits for the preset like one that comes as a controller
+				if(canWait && presetWriteInProgress())
+					return enqueue();
+
 				const auto page = static_cast<Page>(cmd);
 
 				if(!isPageSupported(page))
@@ -812,6 +960,13 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 					default:
 						return true;
 					}
+				}
+
+				// the TX parser tells MIDI output from echoed parameter changes by these, see USB_CABLE_PANEL_DATA
+				if(m_rom.isTIFamily() && page == globalSettingsPage() && (param == MIDI_DATA_CABLE || param == PANEL_DATA_CABLE))
+				{
+					LOG("Ignoring a change of USB cable " << static_cast<int>(param) << " to " << static_cast<int>(value));
+					return true;
 				}
 
 				if(!m_rom.isTIFamily() && page == PAGE_A && m_globalSettings[PLAY_MODE] != PlayModeSingle)
@@ -854,6 +1009,9 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 						applyToSingleEditBuffer(page, SINGLE, param, value);
 					}
 				}
+
+				if(m_rom.isTIFamily() && page != globalSettingsPage())
+					return sendParameterChange(page, part, param, value);
 
 				return send(page, part, param, value);
 			}
@@ -924,6 +1082,8 @@ bool Microcontroller::getSingle(BankNumber _bank, uint32_t _preset, TPreset& _re
 
 bool Microcontroller::requestMulti(BankNumber _bank, uint8_t _program, TPreset& _data)
 {
+	std::lock_guard lock(m_mutex);
+
 	_data[0] = 0;
 
 	if (_bank == BankNumber::EditBuffer)
@@ -945,6 +1105,8 @@ bool Microcontroller::requestMulti(BankNumber _bank, uint8_t _program, TPreset& 
 
 bool Microcontroller::requestSingle(BankNumber _bank, uint8_t _program, TPreset& _data)
 {
+	std::lock_guard lock(m_mutex);
+
 	if (_bank == BankNumber::EditBuffer)
 	{
 		receiveUpgradedPreset();
@@ -962,22 +1124,10 @@ bool Microcontroller::requestSingle(BankNumber _bank, uint8_t _program, TPreset&
 	return getSingle(_bank, _program, _data);
 }
 
-bool Microcontroller::peekSingleEditBuffer(TPreset& _data) const
-{
-	// Move/schwung: copy the cached single-edit-buffer under the mutex, without
-	// requestSingle(EditBuffer)'s receiveUpgradedPreset() call. That side effect
-	// reads/clears the shared HDI08 TX parser and, when driven every few blocks by
-	// the autosave refresh on the emu-loop thread, races the audio thread feeding the
-	// same parser via m_hdi08.exec() (which runs outside the mutex) and can latch the
-	// preset-receive confirmation permanently. This read-only copy keeps the autosave's
-	// current-single fresh while leaving the parser untouched.
-	std::lock_guard lock(m_mutex);
-	_data = m_singleEditBuffer;
-	return true;
-}
-
 bool Microcontroller::writeSingle(BankNumber _bank, uint8_t _program, const TPreset& _data)
 {
+	std::lock_guard lock(m_mutex);
+
 	if (_bank != BankNumber::EditBuffer) 
 	{
 		const auto bank = toArrayIndex(_bank);
@@ -1004,6 +1154,8 @@ bool Microcontroller::writeSingle(BankNumber _bank, uint8_t _program, const TPre
 
 bool Microcontroller::writeMulti(BankNumber _bank, uint8_t _program, const TPreset& _data)
 {
+	std::lock_guard lock(m_mutex);
+
 	if(_bank == BankNumber::A && _program < m_multis.size())
 	{
 		m_multis[_program] = _data;
@@ -1103,29 +1255,9 @@ void Microcontroller::process()
 
 	std::lock_guard lock(m_mutex);
 
-	// Move/schwung watchdog: the DSP's preset-receive confirmation token (0xf4f4f4 /
-	// 0xf400f4) can be missed when the HDI08 TX stream is busy — e.g. a state-restore
-	// param overlay flooding the bus right after a preset load. That latches
-	// waitingForPresetReceiveConfirmation() true forever, so every queued preset write
-	// below stalls indefinitely and patch changes silently stop taking effect (while
-	// direct param writes keep working). If a preset write is queued and otherwise
-	// ready to flush (not loading, RX drained) but the confirmation has not arrived for
-	// many process() cycles, give up the wait — equivalent to the DSP's own
-	// "no upgrade needed" path — so the queue can drain. Normal confirmations arrive
-	// within a cycle or two, so this never fires in the healthy case.
-	if(!m_pendingPresetWrites.empty() && !m_loadingState && m_hdi08.rxEmpty() && waitingForPresetReceiveConfirmation())
-	{
-		if(++m_presetReceiveStall >= 32)
-		{
-			for(auto& parser : m_hdi08TxParsers)
-				parser.waitForPreset(0);
-			m_presetReceiveStall = 0;
-		}
-	}
-	else
-	{
-		m_presetReceiveStall = 0;
-	}
+	// read what the DSPs send while they run, not only after a block: a DSP whose HDI08 output is full stops until it is
+	// read, while the audio thread waits for its audio. The echoes of a burst of parameter changes filled it in one block
+	processHdi08Tx(m_dspMidiOutput);
 
 	if(m_loadingState || m_pendingPresetWrites.empty() || !m_hdi08.rxEmpty() || waitingForPresetReceiveConfirmation())
 		return;
@@ -1133,12 +1265,21 @@ void Microcontroller::process()
 	const auto preset = m_pendingPresetWrites.front();
 	m_pendingPresetWrites.pop_front();
 
-	sendPreset(preset.program, preset.data, preset.isMulti);
+	LOG("Dequeuing pending preset: " << (preset.isMulti ? "Multi" : "Single") << " program " << static_cast<int>(preset.program) << " (remaining=" << m_pendingPresetWrites.size() << ")");
+
+	// The edit buffer, which sendPreset() set when it queued the preset. A parameter change that a state restore applies
+	// behind its presets changed it since, and would be lost with a copy taken then (BUG-10568). Any other one waits in
+	// m_pendingInput until the queue is empty
+	const auto& data = preset.isMulti ? m_multiEditBuffer : preset.program == SINGLE ? m_singleEditBuffer : m_singleEditBuffers[preset.program];
+
+	sendPreset(preset.program, data, preset.isMulti);
 }
 
-#if !SYNTHLIB_DEMO_MODE
 bool Microcontroller::getState(std::vector<unsigned char>& _state, const StateType _type)
 {
+	// held for both requests, the DSP thread must not change the edit buffers in between
+	std::lock_guard lock(m_mutex);
+
 	const auto deviceId = static_cast<uint8_t>(m_globalSettings[DEVICE_ID]);
 
 	std::vector<SMidiEvent> responses;
@@ -1192,6 +1333,9 @@ bool Microcontroller::setState(const std::vector<synthLib::SMidiEvent>& _events)
 	if(_events.empty())
 		return false;
 
+	// held for the whole load, process() on the DSP thread must not send presets while it runs
+	std::lock_guard lock(m_mutex);
+
 	// delay all preset loads until everything is loaded
 	m_loadingState = true;
 
@@ -1214,13 +1358,12 @@ bool Microcontroller::setState(const std::vector<synthLib::SMidiEvent>& _events)
 
 	return true;
 }
-#endif
 
 void Microcontroller::addDSP(DspSingle& _dsp, bool _useEsaiBasedMidiTiming)
 {
-	m_hdi08.addHDI08(_dsp.getHDI08());
+	m_hdi08.addHDI08(_dsp.getHDI08(), _dsp.getMemory());
 	m_hdi08TxParsers.emplace_back(*this);
-	m_midiQueues.emplace_back(_dsp, m_hdi08.getQueue(m_hdi08.size()-1), _useEsaiBasedMidiTiming, m_rom.isTIFamily());
+	m_midiQueues.emplace_back(_dsp, m_hdi08.getQueue(m_hdi08.size()-1), _useEsaiBasedMidiTiming, m_rom.isTIFamily(), m_rom.getModel() == DeviceModel::A);
 }
 
 void Microcontroller::processHdi08Tx(std::vector<synthLib::SMidiEvent>& _midiEvents)
@@ -1234,9 +1377,12 @@ void Microcontroller::processHdi08Tx(std::vector<synthLib::SMidiEvent>& _midiEve
 		{
 			if(parser.append(hdi08.readTX()))
 			{
-				const auto midi = parser.getMidiData();
-				if(i == 0)
-					_midiEvents.insert(_midiEvents.end(), midi.begin(), midi.end());
+				// all DSPs echo the same parameter changes, but each plays its own parts (notes of the arpeggiator)
+				for(const auto& e : parser.getMidiData())
+				{
+					if(i == 0 || e.sysex.empty())
+						_midiEvents.push_back(e);
+				}
 				parser.clearMidiData();
 			}
 		}
@@ -1246,25 +1392,40 @@ void Microcontroller::processHdi08Tx(std::vector<synthLib::SMidiEvent>& _midiEve
 void Microcontroller::readMidiOut(std::vector<synthLib::SMidiEvent>& _midiOut)
 {
 	std::lock_guard lock(m_mutex);
-	processHdi08Tx(_midiOut);
+	processHdi08Tx(m_dspMidiOutput);
+	_midiOut.insert(_midiOut.end(), m_dspMidiOutput.begin(), m_dspMidiOutput.end());
+	m_dspMidiOutput.clear();
 
-	if (!m_pendingSysexInput.empty())
+	// what the DSP sent back of the preset it took is the edit buffer, before anything that came after it applies
+	receiveUpgradedPreset();
+
+	if (!m_pendingInput.empty())
 	{
-		uint32_t eraseCount = 0;
+		// taken out of the queue, so that what runs now does not wait behind itself. A preset write it starts stops
+		// the rest, which goes back
+		auto pending = std::move(m_pendingInput);
+		m_pendingInput.clear();
 
-		for (const auto& input : m_pendingSysexInput)
+		size_t count = 0;
+
+		for (; count < pending.size() && !presetWriteInProgress(); ++count)
 		{
-			if(!m_pendingPresetWrites.empty() || waitingForPresetReceiveConfirmation())
-				break;
+			const auto& input = pending[count];
 
-			sendSysex(input.second, _midiOut, input.first);
-			++eraseCount;
+			if (input.ev.sysex.empty())
+			{
+				processMIDI(input.ev, input.fpState);
+			}
+			else
+			{
+				// a request answered late is still a reply, like those synthLib::Device::process() marks
+				const auto first = _midiOut.size();
+				sendSysex(input.ev.sysex, _midiOut, input.ev.source);
+				markReplies(_midiOut, first, input.ev.source);
+			}
 		}
 
-		if(eraseCount == m_pendingSysexInput.size())
-			m_pendingSysexInput.clear();
-		else if(eraseCount > 0)
-			m_pendingSysexInput.erase(m_pendingSysexInput.begin(), m_pendingSysexInput.begin() + eraseCount);
+		m_pendingInput.insert(m_pendingInput.begin(), std::make_move_iterator(pending.begin() + static_cast<ptrdiff_t>(count)), std::make_move_iterator(pending.end()));
 	}
 
 	if(!m_midiOutput.empty())
@@ -1278,6 +1439,28 @@ void Microcontroller::sendPendingMidiEvents(const uint32_t _maxOffset)
 {
 	for (auto& midiQueue : m_midiQueues)
 		midiQueue.sendPendingMidiEvents(_maxOffset);
+}
+
+bool Microcontroller::enableMidiTimestamps()
+{
+	bool enabled = true;
+	for (auto& midiQueue : m_midiQueues)
+		enabled &= midiQueue.enableTimestamps();
+	return enabled;
+}
+
+void Microcontroller::enableHdi08FlowControl()
+{
+	for (size_t i=0; i<m_hdi08.size(); ++i)
+		m_hdi08.getQueue(i).enableFlowControl(m_rom.isTIFamily());
+}
+
+void Microcontroller::refillMidiQueues()
+{
+	std::lock_guard lock(m_mutex);
+
+	for (auto& midiQueue : m_midiQueues)
+		midiQueue.refill();
 }
 
 PresetVersion Microcontroller::getPresetVersion(const TPreset& _preset)
@@ -1306,6 +1489,8 @@ uint8_t Microcontroller::calcChecksum(const synthLib::SysexBuffer& _data, const 
 
 bool Microcontroller::dspHasBooted() const
 {
+	std::lock_guard lock(m_mutex);
+
 	for (const auto &p : m_hdi08TxParsers)
 	{
 		if(!p.hasDspBooted())
@@ -1316,10 +1501,14 @@ bool Microcontroller::dspHasBooted() const
 
 void Microcontroller::applyToSingleEditBuffer(const Page _page, const uint8_t _part, const uint8_t _param, const uint8_t _value)
 {
-	if(_part == SINGLE)
-		applyToSingleEditBuffer(m_singleEditBuffer, _page, _param, _value);
-	else
-		applyToSingleEditBuffer(m_singleEditBuffers[_part], _page, _param, _value);
+	auto& single = _part == SINGLE ? m_singleEditBuffer : m_singleEditBuffers[_part];
+
+	applyToSingleEditBuffer(single, _page, _param, _value);
+
+	// The TI takes Arp Mode as parameter 15 of page B, but keeps it in the patch where the A, B and C have it, at
+	// parameter 1, and loads it from there. Without the copy, a changed Arp Mode was gone once the patch was loaded again
+	if(m_rom.isTIFamily() && _page == PAGE_B && _param == g_arpModeParamTI)
+		applyToSingleEditBuffer(single, PAGE_B, g_arpMode, _value);
 }
 
 void Microcontroller::applyToSingleEditBuffer(TPreset& _single, const Page _page, const uint8_t _param, const uint8_t _value)
@@ -1380,6 +1569,13 @@ void Microcontroller::applyToMultiEditBuffer(const Page _page, const uint8_t _pa
 			const auto idx = MD_PART_MIDI_CHANNEL + ((_param-PART_MIDI_CHANNEL)*16) + _part;
 			m_multiEditBuffer[idx] = _value;
 		}
+		else if (_param >= PART_ENABLE && _param <= PART_PROG_CHANGE_ENABLE && _param != PURE_TUNING)
+		{
+			// the part's switches are the bits of its state byte, in the order of their parameters
+			const auto bit = 1 << (_param - PART_ENABLE);
+			auto& state = m_multiEditBuffer[MD_PART_STATE + _part];
+			state = static_cast<uint8_t>(_value ? (state | bit) : (state & ~bit));
+		}
 		break;
 	}
 }
@@ -1416,6 +1612,11 @@ bool Microcontroller::waitingForPresetReceiveConfirmation() const
 	return false;
 }
 
+bool Microcontroller::presetWriteInProgress() const
+{
+	return !m_pendingPresetWrites.empty() || waitingForPresetReceiveConfirmation();
+}
+
 void Microcontroller::receiveUpgradedPreset()
 {
 	const auto waitingForPresetConfirmation = waitingForPresetReceiveConfirmation();
@@ -1446,18 +1647,106 @@ void Microcontroller::receiveUpgradedPreset()
 	{
 		copyTo(m_multiEditBuffer);
 	}
-	else if(m_sentPresetProgram == SINGLE)
+	else if(m_sentPresetProgram == SINGLE || m_sentPresetProgram < m_singleEditBuffers.size())
 	{
-		copyTo(m_singleEditBuffer);
-	}
-	else if(m_sentPresetProgram < m_singleEditBuffers.size())
-	{
-		copyTo(m_singleEditBuffers[m_sentPresetProgram]);
+		auto& single = m_sentPresetProgram == SINGLE ? m_singleEditBuffer : m_singleEditBuffers[m_sentPresetProgram];
+
+		// The firmware got the arpeggiator switched off, see sendPreset(). The TI copies page B 1 to 15 when it upgrades
+		const auto arpMode = single[128 + g_arpMode];
+
+		copyTo(single);
+
+		if(firmwareArpMode(PAGE_B, g_arpMode, arpMode) != arpMode)
+		{
+			single[128 + g_arpMode] = arpMode;
+			if(m_rom.isTIFamily())
+				single[128 + g_arpModeParamTI] = arpMode;
+		}
 	}
 }
 
-bool Microcontroller::isValid(const TPreset& _preset)
+bool Microcontroller::isValid(const TPreset& _preset, const bool _isMulti)
 {
-	return _preset[240] >= 32 && _preset[240] <= 127;
+	// the first character of the name, see ROMFile::getSingleName/getMultiName. Byte 240 of a multi is the Part State of
+	// its first part, which dropped multis from a saved state (BUG-10568)
+	const auto c = _preset[_isMulti ? 4 : 240];
+	return c >= 32 && c <= 127;
+}
+
+SysexBuffer Microcontroller::createSingleDump(const ROMFile& _rom, const BankNumber _bank, const uint8_t _program, const TPreset& _preset, const uint8_t _deviceId)
+{
+	SysexBuffer sysex;
+	sysex.reserve(512 + 16);
+
+	sysex.push_back(M_STARTOFSYSEX);
+	sysex.push_back(0x00);
+	sysex.push_back(0x20);
+	sysex.push_back(0x33);
+	sysex.push_back(0x01);
+	sysex.push_back(_deviceId);
+
+	sysex.push_back(DUMP_SINGLE);
+	sysex.push_back(toMidiByte(_bank));
+	sysex.push_back(_program);
+
+	const auto presetSize = _rom.getSinglePresetSize();
+	const auto modelABCsize = ROMFile::getSinglePresetSize(DeviceModel::ABC);
+
+	for (size_t i = 0; i < modelABCsize; ++i)
+		sysex.push_back(_preset[i]);
+
+	// First checksum covers the ABC portion (256 bytes). All models include this.
+	sysex.push_back(calcChecksum(sysex));
+
+	// TI/TI2/Snow presets are 512 bytes. Append the extended data with a second
+	// checksum that covers the entire message including the first checksum.
+	if (presetSize > modelABCsize)
+	{
+		for (size_t i = modelABCsize; i < presetSize; ++i)
+			sysex.push_back(_preset[i]);
+
+		sysex.push_back(calcChecksum(sysex));
+	}
+
+	sysex.push_back(M_ENDOFSYSEX);
+
+	return sysex;
+}
+
+SysexBuffer Microcontroller::createMultiDump(const ROMFile& _rom, const BankNumber _bank, const uint8_t _program, const TPreset& _preset, const uint8_t _deviceId)
+{
+	SysexBuffer sysex;
+	sysex.reserve(512 + 16);
+
+	sysex.push_back(M_STARTOFSYSEX);
+	sysex.push_back(0x00);
+	sysex.push_back(0x20);
+	sysex.push_back(0x33);
+	sysex.push_back(0x01);
+	sysex.push_back(_deviceId);
+
+	sysex.push_back(DUMP_MULTI);
+	sysex.push_back(toMidiByte(_bank));
+	sysex.push_back(_program);
+
+	const auto presetSize = _rom.getMultiPresetSize();
+	const auto modelABCsize = ROMFile::getSinglePresetSize(DeviceModel::ABC);
+
+	for (size_t i = 0; i < modelABCsize; ++i)
+		sysex.push_back(_preset[i]);
+
+	sysex.push_back(calcChecksum(sysex));
+
+	if (presetSize > modelABCsize)
+	{
+		for (size_t i = modelABCsize; i < presetSize; ++i)
+			sysex.push_back(_preset[i]);
+
+		sysex.push_back(calcChecksum(sysex));
+	}
+
+	sysex.push_back(M_ENDOFSYSEX);
+
+	return sysex;
 }
 }

@@ -129,28 +129,34 @@ namespace synthLib
 	{
 		if(!_isMidiFileData)
 		{
-			std::vector<size_t> indices;
-
+			// A sysex message carries seven bit data only, no status byte may appear between its
+			// $f0 and the $f7 that terminates it. Pairing every $f0 with the next $f7 without
+			// checking that turns arbitrary binary into a message: preset files of other plugins
+			// regularly contain such a pair by coincidence, and the caller then believes the file
+			// was parsed and stops looking for the format it actually is. (BUG-10313)
 			for (size_t i = 0; i < _src.size(); ++i)
 			{
-				if (indices.size() & 1)
-				{
-					if (_src[i] == 0xf7)
-						indices.push_back(i);
-				}
-				else if (_src[i] == 0xf0)
-				{
-					indices.push_back(i);
-				}
-			}
+				if (_src[i] != 0xf0)
+					continue;
 
-			if (indices.size() & 1)
-				indices.pop_back();
+				for (size_t j = i + 1; j < _src.size(); ++j)
+				{
+					const auto byte = _src[j];
 
-			for(size_t i=0; i<indices.size(); i += 2)
-			{
-				auto& e =_dst.emplace_back();
-				e.assign(_src.begin() + indices[i], _src.begin() + indices[i + 1] + 1);
+					if (byte == 0xf7)
+					{
+						_dst.emplace_back().assign(_src.begin() + i, _src.begin() + j + 1);
+						i = j;
+						break;
+					}
+
+					if (byte & 0x80)
+					{
+						// not a message, resume at the offending byte, it might start one itself
+						i = j - 1;
+						break;
+					}
+				}
 			}
 			return;
 		}
@@ -188,6 +194,17 @@ namespace synthLib
 		}
 	}
 
+	// A message framed twice - $f0 $f0 ... $f7 $f7 - can come from a host or wrapper that puts
+	// $f0/$f7 around data which already carries them. Drop the extra byte at whichever end has one.
+	void MidiToSysex::removeDuplicateFraming(SysexBuffer& _sysex)
+	{
+		if (_sysex.size() > 1 && _sysex[0] == 0xf0 && _sysex[1] == 0xf0)
+			_sysex.erase(_sysex.begin());
+
+		if (_sysex.size() > 1 && _sysex[_sysex.size() - 1] == 0xf7 && _sysex[_sysex.size() - 2] == 0xf7)
+			_sysex.pop_back();
+	}
+
 	bool MidiToSysex::extractSysexFromFile(SysexBufferList& _messages, const std::string& _filename)
 	{
 		SysexBuffer data;
@@ -201,7 +218,9 @@ namespace synthLib
 	bool MidiToSysex::extractSysexFromData(SysexBufferList& _messages, const SysexBuffer& _data)
 	{
 		constexpr uint8_t midiHeader[] = "MThd";
-		const auto isMidiFile = _data.size() >= 4 && memcmp(_data.data(), midiHeader, 4) == 0;
+		const auto isMidiFile = _data.size() >= 4 && memcmp(_data.data(), midiHeader, 4) == 0 
+			&& _data.back() != 0xf7; /* skip strange ".mid" files that are actually just a concatenation of sysex messages with a very small MTHd header. Source unknown. Aura editor export? */
+
 		splitMultipleSysex(_messages, _data, isMidiFile);
 		return !_messages.empty();
 	}

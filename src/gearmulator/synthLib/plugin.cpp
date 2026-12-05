@@ -1,6 +1,7 @@
 #include "plugin.h"
 #include "device.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "baseLib/os.h"
@@ -18,6 +19,9 @@ namespace synthLib
 	, m_deviceSamplerate(_device->getSamplerate())
 	, m_callbackDeviceInvalid(std::move(_callbackDeviceInvalid))
 	{
+		std::vector<float> rates;
+		m_device->getDynamicSamplerates(rates);
+		m_resampler.prepareDeviceSamplerates(rates);
 	}
 
 	void Plugin::addMidiEvent(const SMidiEvent& _ev)
@@ -32,6 +36,12 @@ namespace synthLib
 		m_midiInRingBuffer.push_back(_ev);
 	}
 
+	bool Plugin::setDspClockPercent(const uint32_t _percent)
+	{
+		std::lock_guard lock(m_lock);
+		return m_device && m_device->setDspClockPercent(_percent);
+	}
+
 	bool Plugin::setPreferredDeviceSamplerate(const float _samplerate)
 	{
 		std::lock_guard lock(m_lock);
@@ -44,7 +54,7 @@ namespace synthLib
 		if(!m_device->setSamplerate(sr))
 			return false;
 
-		m_deviceSamplerate = sr;
+		m_deviceSamplerate = m_device->getSamplerate();
 		m_resampler.setSamplerates(m_hostSamplerate, m_deviceSamplerate);
 
 		updateDeviceLatency();
@@ -57,6 +67,7 @@ namespace synthLib
 
 		m_deviceSamplerate = m_device->getDeviceSamplerate(_preferredDeviceSamplerate, _hostSamplerate);
 		m_device->setSamplerate(m_deviceSamplerate);
+		m_deviceSamplerate = m_device->getSamplerate();
 		m_resampler.setSamplerates(_hostSamplerate, m_deviceSamplerate);
 
 		m_hostSamplerate = _hostSamplerate;
@@ -65,7 +76,15 @@ namespace synthLib
 		updateDeviceLatency();
 	}
 
-	void Plugin::process(const TAudioInputs& _inputs, const TAudioOutputs& _outputs, size_t _count, const float _bpm, const float _ppqPos, const bool _isPlaying)
+	void Plugin::setResamplerMode(const Resampler::Mode _mode)
+	{
+		std::lock_guard lock(m_lock);
+		m_resampler.setResamplerMode(_mode);
+		updateDeviceLatency();
+	}
+
+	void Plugin::process(const TAudioInputs& _inputs, const TAudioOutputs& _outputs, size_t _count, const float _bpm,
+		const double _ppqPos, const bool _isPlaying, const bool _hasPpqPosition, const HostLoop& _loop)
 	{
 		baseLib::setFlushDenormalsToZero();
 
@@ -73,7 +92,7 @@ namespace synthLib
 		TAudioOutputs outputs(_outputs);
 
 		for(size_t i=0; i<inputs.size(); ++i)
-			inputs[i] = _inputs[i] ? _inputs[i] : getDummyBuffer(_count);
+			inputs[i] = _inputs[i] ? _inputs[i] : getSilence(_count);
 
 		for(size_t i=0; i<outputs.size(); ++i)
 			outputs[i] = _outputs[i] ? _outputs[i] : getDummyBuffer(_count);
@@ -82,13 +101,52 @@ namespace synthLib
 
 		if(!m_device->isValid())
 		{
-			m_device = m_callbackDeviceInvalid(m_device);
+			if(!m_deviceInvalidReported)
+			{
+				m_deviceInvalidReported = true;
+				if(m_callbackDeviceInvalid)
+					m_callbackDeviceInvalid(m_device);
+			}
 
-			if(!m_device || !m_device->isValid())
-				return;
+			for(auto* output : outputs)
+				std::fill_n(output, _count, 0.0f);
+			return;
+		}
+
+		// Firmware can change the device clock during a patch/state change. Switching the
+		// resampler over means building new filter tables and prewarming them, which must not
+		// happen on this thread, so only note it down here.
+		const auto deviceRate = m_device->getSamplerate();
+		if(deviceRate > 0 && deviceRate != m_deviceSamplerate)
+			m_pendingDeviceSamplerate.store(deviceRate, std::memory_order_relaxed);
+
+		const auto discontinuity = updateTransport(_bpm, _ppqPos, _isPlaying, _hasPpqPosition, _count);
+		if (discontinuity != TransportDiscontinuity::None)
+		{
+			SMidiEvent marker(MidiEventSource::Internal);
+			marker.type = MidiEventType::TransportDiscontinuity;
+			marker.transportGeneration = m_transportGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+
+			// A very large host block can overflow the input ring and stage some of
+			// that same block's events early. They belong to the new transport
+			// generation, and the marker must still reach the device before them.
+			for (auto& event : m_midiIn)
+				stampTransportGeneration(event);
+			m_midiIn.insert(m_midiIn.begin(), marker);
+		}
+
+		// Where the host is, for everything in the device that follows it, the arpeggiator for example. It goes first,
+		// after a discontinuity marker, so that the device knows the position before the notes at the block start
+		{
+			SMidiEvent transport(MidiEventSource::Internal);
+			transport.type = MidiEventType::HostTransport;
+			transport.transport = {_ppqPos, _bpm, _isPlaying, _hasPpqPosition};
+			const auto first = discontinuity != TransportDiscontinuity::None ? 1 : 0;
+			stampTransportGeneration(*m_midiIn.insert(m_midiIn.begin() + first, transport));
 		}
 
 		processMidiInEvents();
+		insertLoopWraps(_bpm, _ppqPos, _isPlaying, _hasPpqPosition, _count, _loop);
 		processMidiClock(_bpm, _ppqPos, _isPlaying, _count);
 
 		m_resampler.process(inputs, outputs, m_midiIn, m_midiOut, static_cast<uint32_t>(_count), 
@@ -102,6 +160,8 @@ namespace synthLib
 
 	void Plugin::getMidiOut(std::vector<SMidiEvent>& _midiOut)
 	{
+		// setState() clears it on the host's thread
+		std::lock_guard lock(m_lock);
 		std::swap(_midiOut, m_midiOut);
 		m_midiOut.clear();
 	}
@@ -116,7 +176,9 @@ namespace synthLib
 		if(!_device)
 			return;
 
-		std::lock_guard lock(m_lock);
+		// Both locks at once, like setState() below takes them: holding m_lock alone here, setState() would wait for
+		// m_lockAddMidiEvent while addMidiEvent() holds that one and waits for m_lock
+		std::scoped_lock lock(m_lock, m_lockAddMidiEvent);
 
 		std::vector<uint8_t> deviceState;
 		getState(deviceState, StateTypeGlobal);
@@ -124,31 +186,47 @@ namespace synthLib
 		delete m_device;
 
 		m_device = _device;
+		m_deviceInvalidReported = false;
 
 		m_device->setSamplerate(m_deviceSamplerate);
 		if(!deviceState.empty())
 			setState(deviceState);
+		m_deviceSamplerate = m_device->getSamplerate();
+		std::vector<float> rates;
+		m_device->getDynamicSamplerates(rates);
+		m_resampler.prepareDeviceSamplerates(rates);
+		m_resampler.setSamplerates(m_hostSamplerate, m_deviceSamplerate);
 
 		// MIDI clock has to send the start event again, some device find it confusing and do strange things if there isn't any
-		m_midiClock.restart();
+		if (m_midiClockEnabled)
+			m_midiClock.restart();
 
 		updateDeviceLatency();
 	}
 
-#if !SYNTHLIB_DEMO_MODE
-	bool Plugin::getState(std::vector<uint8_t>& _state, StateType _type) const
+	bool Plugin::getState(std::vector<uint8_t>& _state, StateType _type)
 	{
+		// Hosts save and load on their own thread, usually while audio is running. Without the lock, the device's state
+		// code and process() work on the same data at the same time
+		std::lock_guard lock(m_lock);
+
 		if(!m_device)
 			return false;
 
 		_state.push_back(g_stateVersion);
 		_state.push_back(_type);
 
-		return m_device->getState(_state, _type);
+		// What the host or the editor sent since the last process() call still waits in the queue, but it is part of
+		// the state already: a host that saves before it processes the plugin again would save without it
+		processMidiInEvents();
+
+		return m_device->getStateWithPendingMidi(_state, _type, m_midiIn);
 	}
 
-	bool Plugin::setState(const std::vector<uint8_t>& _state) const
+	bool Plugin::setState(const std::vector<uint8_t>& _state)
 	{
+		std::scoped_lock lock(m_lock, m_lockAddMidiEvent);
+
 		if(!m_device)
 			return false;
 
@@ -168,27 +246,34 @@ namespace synthLib
 		auto state = _state;
 		state.erase(state.begin(), state.begin() + 2);
 
-		return m_device->setState(state, stateType);
+		const auto restored = m_device->setState(state, stateType);
+		if (restored)
+		{
+			// Pending events belong to the previous state. New input waits for restore.
+			m_midiInRingBuffer.clear();
+			m_midiIn.clear();
+			m_midiOut.clear();
+			m_pendingSysexInput = {};
+			m_resampler.clearMidi();
+		}
+		return restored;
 	}
-#endif
 	void Plugin::insertMidiEvent(const SMidiEvent& _ev)
 	{
-		if(m_midiIn.empty() || m_midiIn.back().offset <= _ev.offset)
+		// Find the slot before inserting: stampTransportGeneration() only writes
+		// transportGeneration, never offset, so the position does not depend on it. That lets the
+		// event be copied into place once and stamped there, instead of copied into a local and
+		// then again into the vector - this runs per clock tick on the audio thread.
+		auto it = m_midiIn.end();
+
+		if(!m_midiIn.empty() && m_midiIn.back().offset > _ev.offset)
 		{
-			m_midiIn.push_back(_ev);
-			return;
+			it = m_midiIn.begin();
+			while (it != m_midiIn.end() && it->offset <= _ev.offset)
+				++it;
 		}
 
-		for (auto it = m_midiIn.begin(); it != m_midiIn.end(); ++it)
-		{
-			if (it->offset > _ev.offset)
-			{
-				m_midiIn.insert(it, _ev);
-				return;
-			}
-		}
-
-		m_midiIn.push_back(_ev);
+		stampTransportGeneration(*m_midiIn.insert(it, _ev));
 	}
 
 	bool Plugin::setLatencyBlocks(uint32_t _latencyBlocks)
@@ -203,9 +288,21 @@ namespace synthLib
 		return true;
 	}
 
-	void Plugin::processMidiClock(const float _bpm, const float _ppqPos, const bool _isPlaying, const size_t _sampleCount)
+	void Plugin::setMidiClockEnabled(bool _enabled)
 	{
-		m_midiClock.process(_bpm, _ppqPos, _isPlaying, _sampleCount);
+		if (m_midiClockEnabled == _enabled)
+			return;
+
+		m_midiClockEnabled = _enabled;
+
+		if (_enabled)
+			m_midiClock.restart();
+	}
+
+	void Plugin::processMidiClock(const float _bpm, const double _ppqPos, const bool _isPlaying, const size_t _sampleCount)
+	{
+		if (m_midiClockEnabled)
+			m_midiClock.process(_bpm, _ppqPos, _isPlaying, _sampleCount);
 	}
 
 	float* Plugin::getDummyBuffer(size_t _minimumSize)
@@ -216,6 +313,33 @@ namespace synthLib
 		return m_dummyBuffer.data();
 	}
 
+	const float* Plugin::getSilence(const size_t _minimumSize)
+	{
+		if(m_silence.size() < _minimumSize)
+			m_silence.resize(_minimumSize, 0.0f);
+
+		return m_silence.data();
+	}
+
+	bool Plugin::applyPendingDeviceSamplerate()
+	{
+		const auto rate = m_pendingDeviceSamplerate.exchange(0.0f, std::memory_order_relaxed);
+
+		if(rate <= 0.0f)
+			return false;
+
+		std::lock_guard lock(m_lock);
+
+		if(rate == m_deviceSamplerate)
+			return false;
+
+		m_deviceSamplerate = rate;
+		m_resampler.setDeviceSamplerate(rate);
+		updateDeviceLatency();
+
+		return true;
+	}
+
 	void Plugin::updateDeviceLatency()
 	{
 		if(m_blockSize <= 0 || m_hostSamplerate <= 0)
@@ -224,8 +348,22 @@ namespace synthLib
 		const auto latency = static_cast<uint32_t>(std::ceil(static_cast<float>(m_blockSize * m_extraLatencyBlocks) * m_device->getSamplerate() * m_hostSamplerateInv));
 		m_device->setExtraLatencySamples(latency);
 
-		m_deviceLatencyMidiToOutput = static_cast<uint32_t>(static_cast<float>(m_device->getInternalLatencyMidiToOutput()) * m_hostSamplerate / m_device->getSamplerate());
-		m_deviceLatencyInputToOutput = static_cast<uint32_t>(static_cast<float>(m_device->getInternalLatencyInputToOutput()) * m_hostSamplerate / m_device->getSamplerate());
+		m_deviceLatencyMidiToOutput = static_cast<float>(m_device->getInternalLatencyMidiToOutput()) * m_hostSamplerate / m_device->getSamplerate();
+		m_deviceLatencyInputToOutput = static_cast<float>(m_device->getInternalLatencyInputToOutput()) * m_hostSamplerate / m_device->getSamplerate();
+
+		updateLatencies();
+	}
+
+	void Plugin::updateLatencies()
+	{
+		const auto blocks = m_blockSize * m_extraLatencyBlocks;
+		const auto out = m_resampler.getOutputLatency();
+		const auto in = m_resampler.getInputLatency();
+
+		const auto round = [](const float _samples) { return static_cast<uint32_t>(std::lround(_samples)); };
+
+		m_latencyMidiToOutput.store(blocks + round(m_deviceLatencyMidiToOutput + out), std::memory_order_relaxed);
+		m_latencyInputToOutput.store(blocks + round(m_deviceLatencyInputToOutput + out + in), std::memory_order_relaxed);
 	}
 
 	void Plugin::processMidiInEvents()
@@ -240,7 +378,17 @@ namespace synthLib
 
 	void Plugin::processMidiInEvent(const SMidiEvent& _ev)
 	{
-		// sysex might be sent in multiple chunks. Happens if coming from hardware
+		if (_ev.type == MidiEventType::TransportDiscontinuity)
+		{
+			auto marker = _ev;
+			marker.transportGeneration = m_transportGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+			m_midiIn.push_back(std::move(marker));
+			return;
+		}
+
+		// sysex might be sent in multiple chunks. Happens if coming from hardware.
+		// Stamp in place after copying, including file-player SysEx that opted
+		// into cancellation when its song changes.
 		if (!_ev.sysex.empty())
 		{
 			const bool isComplete = _ev.sysex.front() == M_STARTOFSYSEX && _ev.sysex.back() == M_ENDOFSYSEX;
@@ -248,6 +396,7 @@ namespace synthLib
 			if (isComplete)
 			{
 				m_midiIn.push_back(_ev);
+				stampTransportGeneration(m_midiIn.back());
 				return;
 			}
 
@@ -267,12 +416,116 @@ namespace synthLib
 				if (isEnd)
 				{
 					m_midiIn.push_back(m_pendingSysexInput);
+					stampTransportGeneration(m_midiIn.back());
 					m_pendingSysexInput.sysex.clear();
 				}
 			}
+
+			// The chunk has been folded into m_pendingSysexInput, and the whole message pushed if this
+			// was its last piece. Falling through used to push the raw fragment as well, so the device
+			// got headless slices of the dump on top of the reassembled message. A fragment with no
+			// start before it is garbage to the firmware's parser too, so it is dropped the same way.
+			return;
 		}
 
 		m_midiIn.push_back(_ev);
+		stampTransportGeneration(m_midiIn.back());
+	}
+
+	void Plugin::stampTransportGeneration(SMidiEvent& _event) const
+	{
+		if (isTransportBound(_event))
+			_event.transportGeneration = m_transportGeneration.load(std::memory_order_relaxed);
+	}
+
+	TransportDiscontinuity Plugin::updateTransport(const float _bpm, const double _ppqPos, const bool _isPlaying,
+		const bool _hasPpqPosition, const size_t _sampleCount)
+	{
+		TransportDiscontinuity result = TransportDiscontinuity::None;
+		if (m_transportInitialized)
+		{
+			if (_isPlaying != m_lastIsPlaying)
+				result = _isPlaying ? TransportDiscontinuity::Start : TransportDiscontinuity::Stop;
+			else if (_isPlaying && _hasPpqPosition && m_lastHasPpqPosition &&
+				_bpm > 0.0f && m_lastBpm > 0.0f && m_hostSamplerate > 0.0f)
+			{
+				const auto advanced = m_lastPpqPos +
+					static_cast<double>(m_lastSampleCount) * static_cast<double>(m_lastBpm) /
+					(60.0 * static_cast<double>(m_hostSamplerate));
+				// A wrap already placed in the last block is not a jump. Should the host not have taken it after
+				// all, a second marker would only cut the notes again, so a straight run passes as well.
+				const auto wrapped = advanced - m_loopWrapPpq;
+				// About 5 ms at 120 BPM: wide enough for host float/tempo jitter,
+				// narrow enough to catch seeks, loop wraps and bounce restarts.
+				if (std::fabs(_ppqPos - wrapped) > 0.01 && std::fabs(_ppqPos - advanced) > 0.01)
+					result = TransportDiscontinuity::Seek;
+			}
+		}
+
+		m_transportInitialized = true;
+		m_lastIsPlaying = _isPlaying;
+		m_lastBpm = _bpm;
+		m_lastPpqPos = _ppqPos;
+		m_lastHasPpqPosition = _hasPpqPosition;
+		m_lastSampleCount = _sampleCount;
+		m_loopWrapPpq = 0.0;
+		return result;
+	}
+
+	void Plugin::insertLoopWraps(const float _bpm, const double _ppqPos, const bool _isPlaying,
+		const bool _hasPpqPosition, const size_t _sampleCount, const HostLoop& _loop)
+	{
+		const auto length = _loop.ppqEnd - _loop.ppqStart;
+
+		if (!_loop.active || !_isPlaying || !_hasPpqPosition || _bpm <= 0.0f || m_hostSamplerate <= 0.0f || length <= 0.0)
+			return;
+
+		// Only a position inside the loop goes back at its end. The tolerance is the one updateTransport() allows
+		if (_ppqPos < _loop.ppqStart - 0.01 || _ppqPos >= _loop.ppqEnd)
+			return;
+
+		const auto samplesPerQuarter = 60.0 * static_cast<double>(m_hostSamplerate) / static_cast<double>(_bpm);
+		const auto loopSamples = length * samplesPerQuarter;
+
+		// A loop shorter than a sample cannot be told apart from standing still
+		if (loopSamples < 1.0)
+			return;
+
+		// A wrap on the last sample or later is the next block's start, updateTransport() catches it there
+		for (auto wrapAt = (_loop.ppqEnd - _ppqPos) * samplesPerQuarter; wrapAt < static_cast<double>(_sampleCount); wrapAt += loopSamples)
+		{
+			// The host puts the first event of the new pass on the wrap sample rounded either way. One sample early
+			// keeps it behind the marker, while all an event of the old pass there can be is the note-off at its end
+			const auto offset = std::max(0, static_cast<int>(std::lround(wrapAt)) - 1);
+
+			SMidiEvent marker(MidiEventSource::Internal);
+			marker.type = MidiEventType::TransportDiscontinuity;
+			marker.transportGeneration = m_transportGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+			marker.offset = offset;
+
+			for (auto& event : m_midiIn)
+			{
+				if (event.offset >= offset && event.type != MidiEventType::TransportDiscontinuity)
+					stampTransportGeneration(event);
+			}
+
+			const auto it = std::find_if(m_midiIn.begin(), m_midiIn.end(), [offset](const SMidiEvent& _event)
+			{
+				return _event.offset >= offset && _event.type != MidiEventType::TransportDiscontinuity;
+			});
+			const auto markerIt = m_midiIn.insert(it, marker);
+
+			// Where the host is from there on, the start of the loop, so that the arpeggiator follows the wrap on its
+			// sample and not with the next block
+			SMidiEvent transport(MidiEventSource::Internal);
+			transport.type = MidiEventType::HostTransport;
+			transport.transport = {_loop.ppqStart - (wrapAt - offset) / samplesPerQuarter, _bpm, true, true};
+			transport.offset = offset;
+			stampTransportGeneration(transport);
+			m_midiIn.insert(markerIt + 1, transport);
+
+			m_loopWrapPpq += length;
+		}
 	}
 
 	void Plugin::setBlockSize(const uint32_t _blockSize)
@@ -284,13 +537,11 @@ namespace synthLib
 
 	uint32_t Plugin::getLatencyMidiToOutput() const
 	{
-		std::lock_guard lock(m_lock);
-		return m_blockSize * m_extraLatencyBlocks + m_deviceLatencyMidiToOutput + m_resampler.getOutputLatency();
+		return m_latencyMidiToOutput.load(std::memory_order_relaxed);
 	}
 
 	uint32_t Plugin::getLatencyInputToOutput() const
 	{
-		std::lock_guard lock(m_lock);
-		return m_blockSize * m_extraLatencyBlocks + m_deviceLatencyInputToOutput + m_resampler.getOutputLatency() + m_resampler.getInputLatency();
+		return m_latencyInputToOutput.load(std::memory_order_relaxed);
 	}
 }
