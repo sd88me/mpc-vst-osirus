@@ -69,17 +69,14 @@ if [ -f "$SDK/LICENSE" ]; then cp "$SDK/LICENSE" "$FOLDER/MPC-Plugin-SDK-LICENSE
 if [ "${1:-}" = beta ]; then
   [ -d "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" ] && roms_to "${OSIRUS_ROMS:-$HOME/roms/virus/Access Virus C (am29f040b_6v6)}" "$FOLDER/VST/osirus/roms"
 fi
-# Generate the native skin and package the lighter Galaxpel variant.
+# Package the native Galaxpel skin.
 if [ -f tools/make_tui.py ]; then
-  skin_src="$(mktemp -d)"
-  trap 'rm -rf "$skin_src"' EXIT
   python3 tools/make_custom.py --art-only
-  OSIRUS_SKIN_OUT="$skin_src" python3 tools/make_tui.py
-  python3 tools/make_lite_skin.py "$skin_src" "$FOLDER/Plugin Skins"
+  OSIRUS_SKIN_OUT="$FOLDER/Plugin Skins" python3 tools/make_tui.py
 elif [ -d skins ]; then cp -r skins/. "$FOLDER/Plugin Skins/"
 else
   [ -f build/sdk-native/params.json ] || { echo "run ./build-sdk.sh test once first (params.json for the default skin)" >&2; exit 1; }
   python3 "$SDK/tools/gen_ui.py" --params build/sdk-native/params.json --out "$FOLDER/Plugin Skins" >/dev/null
 fi
-python3 "$SDK/tools/validate.py" "$FOLDER" || true
+MPC_SDK="$SDK" python3 tools/validate_arm64.py "$FOLDER" || true
 echo "built: $FOLDER"
