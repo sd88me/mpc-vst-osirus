@@ -1,5 +1,8 @@
 #include "pad_favourites.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 
 namespace {

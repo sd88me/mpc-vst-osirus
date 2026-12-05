@@ -72,6 +72,14 @@ add_executable(osirus_boot_file_cache_test test/boot_file_cache_test.cpp)
 target_include_directories(osirus_boot_file_cache_test PRIVATE src/dsp)
 target_link_libraries(osirus_boot_file_cache_test PRIVATE Threads::Threads)
 
+add_executable(osirus_pad_favourites_test tests/pad_favourites_test.cpp)
+target_include_directories(osirus_pad_favourites_test PRIVATE src)
+
+enable_testing()
+add_test(NAME osirus_midi_clock COMMAND osirus_midi_clock_test)
+add_test(NAME osirus_boot_file_cache COMMAND osirus_boot_file_cache_test)
+add_test(NAME osirus_pad_favourites COMMAND osirus_pad_favourites_test)
+
 add_executable(osirus_romcheck test/romcheck.cpp)
 target_link_libraries(osirus_romcheck PRIVATE osirus_dsp)
 

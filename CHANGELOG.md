@@ -1,13 +1,8 @@
 # Changelog
 
-## 1.1.1
+## Unreleased
 
-- Move emulator workers onto available efficiency cores when a fourth DSP uses the spare performance core. Preserve the 1,152-frame live reserve and report an empty PCM buffer accurately from startup.
-- Qualify playback, project state and Arranger bounce on the MPC One Gen 2 with Virus C. Run the five-minute four-instance hardware harness with zero underruns and zero missed render deadlines. [MPC One Gen 2 qualification](docs/tests/2026-12-06-release-1.1.1.md)
-
-## 1.1.0 candidate changes
-
-See the [1.1.0 candidate qualification record](docs/tests/2026-12-05-release-1.1.0.md) for package hashes and test results.
+The [fork 1.1.1 qualification](docs/tests/2026-12-06-release-1.1.1.md) and the [earlier 1.1.0 candidate qualification](docs/tests/2026-12-05-release-1.1.0.md) record the exact packages tested on MPC One Gen 2.
 
 ### Presets
 
@@ -30,8 +25,7 @@ See the [1.1.0 candidate qualification record](docs/tests/2026-12-05-release-1.1
 - Measure DSP CPU per instance. Distribute DSP threads across available fast cores, move emulator workers to a spare fast core when available, and respect the host's CPU affinity.
 - Wake the emulator for audio demand and control events. Copy audio in contiguous blocks, reduce per-frame bookkeeping, and let the emulator wait when the output queue is full.
 - Keep the configured reserve for live callbacks, including after note release. Render offline in chunks sized to fit the DSP ring. [Engine and bounce validation](docs/tests/2026-12-01-engine-and-bounce.md)
-- Add an experimental 1,536-frame live reserve for four-instance tests. The 60-second preset sweep still recorded dropouts, and the setting adds 17.41 ms of queue latency at 44.1 kHz. [Four-instance verification](docs/tests/2026-12-05-four-instance-reserve.md)
-- Default to a 1,152-frame live reserve in the ARM64 build and use the spare fast core when a fourth DSP would otherwise share a core. [Hardware results](docs/tests/2026-12-05-four-instance-reserve.md#release-build-default)
+- Default to a 1,152-frame live reserve on ARM64. When a fourth DSP needs the spare performance core, distribute emulator workers across available efficiency cores. Report an empty PCM buffer accurately from startup. [Four-instance verification](docs/tests/2026-12-05-four-instance-endurance-follow-up.md)
 - Emit fewer ARM64 instructions for short DSP56300 `REP DIV` sequences, with a guarded rotation for bounded division by `0x400`.
 - Wake the interface worker when controls change, poll less often at idle, and resume the faster refresh while controls settle.
 - Add opt-in traces that correlate host callbacks, preset recalls, PCM ring fill and DSP production time. [CPU benchmark](docs/cpu-benchmark.md#trace-preset-changes-in-the-mpc-application) · [Verification](docs/tests/2026-12-04-performance.md)
@@ -63,6 +57,7 @@ See the [1.1.0 candidate qualification record](docs/tests/2026-12-05-release-1.1
 
 - Bundle MPC Plugin SDK 1.1 and its MIT licence for reproducible builds and tests. Allow alternate SDK checkouts through `MPC_SDK`.
 - Add MIDI clock and offline MIDI tests, extend VST bounce and shutdown coverage at 44.1 and 48 kHz, and test the new ARM64 division paths.
+- Register ROM-free tests for MIDI clock and scheduling, boot-file caching, and pad favourites with CTest.
 - Extend `osirus_soak` with multiple instances, idle and playing workloads, CPU and render-time measurements, and note onset. Enable Linux JIT symbol output with `OSIRUS_PERF_JIT=1`.
 
-See the [MPC CPU and latency benchmarks](docs/cpu-benchmark.md) and [MPC memory measurements](docs/memory-benchmark.md) for results and test scope.
+See the [test records and reproduction steps](docs/tests/README.md), [MPC CPU and latency benchmarks](docs/cpu-benchmark.md), and [MPC memory measurements](docs/memory-benchmark.md).
