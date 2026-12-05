@@ -1,6 +1,7 @@
 #pragma once
 
-#include <thread>
+#include <atomic>
+#include <memory>
 #include <vector>
 #include <string>
 
@@ -52,7 +53,7 @@ public:
 	static std::string getMultiName(const TPreset& _preset);
 	static std::string getPresetName(const TPreset& _preset, uint32_t _first, uint32_t _last);
 
-	std::thread bootDSP(DspSingle& _dsp) const;
+		std::shared_ptr<const std::atomic<bool>> bootDSP(DspSingle& _dsp) const;
 
 	bool isValid() const { return m_bootRom.size > 0; }
 

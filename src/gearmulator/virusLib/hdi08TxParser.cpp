@@ -172,7 +172,6 @@ namespace virusLib
 						m_remainingPresetBytes = m_mc.getROM().getSinglePresetSize();
 						break;
 					}
-					LOG("DSP TX [Preset] Version=" << static_cast<int>(version) << ", size=" << m_remainingPresetBytes << " bytes");
 				}
 
 				uint32_t shift = 16;
@@ -186,10 +185,7 @@ namespace virusLib
 				}
 
 				if(m_remainingPresetBytes == 0)
-				{
-					LOG("DSP TX [Preset] Upgrade complete, received " << m_presetData.size() << " bytes");
 					m_state = m_stateAfterPreset;
-				}
 			}
 			break;
 		case State::StatusReport:
@@ -215,14 +211,13 @@ namespace virusLib
 
 	bool Hdi08TxParser::beginPreset(const dsp56k::TWord _data)
 	{
+		// Preset acknowledgements are handled on the audio producer. Keep
+		// normal transfers independent of the console's process-wide lock.
 		if(_data == 0xf4f4f4)
 		{
 			m_remainingPresetBytes = 0;
-			LOG("DSP TX [Preset] No upgrade needed (F4F4F4)");
 			return false;
 		}
-
-		LOG("DSP TX [Preset] Begin receiving upgraded preset (F400F4)");
 
 		m_presetData.clear();
 
@@ -230,10 +225,6 @@ namespace virusLib
 		{
 			m_remainingPresetBytes = std::numeric_limits<uint32_t>::max();
 			LOG("DSP TX [Preset] WARNING: No one requested a preset upgrade, guessing size from version byte");
-		}
-		else
-		{
-			LOG("DSP TX [Preset] Expecting " << m_remainingPresetBytes << " bytes");
 		}
 
 		m_stateAfterPreset = m_state;

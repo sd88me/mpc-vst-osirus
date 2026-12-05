@@ -678,8 +678,33 @@ namespace dsp56k
 			if(_iterationCount > 1)
 			{
 				loopIteration(true, false);							// carry comes from SR
+				const auto endMiddleSteps = m_asm.newLabel();
+				if (_iterationCount >= 12)
+				{
+					// The MPC rotation also handles a negative dividend if the first
+					// step puts the accumulator in [-D, D), for D = 0x400 << 24.
+					constexpr unsigned width = 35;
+					constexpr auto divisor = uint64_t{1} << (width - 1 + g_aluBitOffset);
+					const auto shift = _iterationCount - 2;
+					const auto regular = m_asm.newLabel();
+
+					m_asm.eor(carry, r64(sPos), asmjit::Imm(divisor));
+					m_asm.cbnz(carry, regular);
+					m_asm.add(s, alu, r64(sPos));
+					m_asm.lsr(carry, s.get(), asmjit::Imm(width + g_aluBitOffset));
+					m_asm.cbnz(carry, regular);
+					m_asm.ubfx(carry, s.get(), asmjit::Imm(width - shift + g_aluBitOffset), asmjit::Imm(shift));
+					if constexpr(g_aluBitOffset != 0)
+						m_asm.lsl(carry, carry, asmjit::Imm(g_aluBitOffset));
+					m_asm.ubfx(s, s.get(), asmjit::Imm(g_aluBitOffset), asmjit::Imm(width - shift));
+					m_asm.orr(alu, carry.get(), s.get(), asmjit::arm::lsl(shift + g_aluBitOffset));
+					m_asm.sub(alu, r64(sPos));
+					m_asm.jmp(endMiddleSteps);
+					m_asm.bind(regular);
+				}
 				for (TWord i = 1; i < _iterationCount - 1; ++i)
 					loopIterationInvariant(false, false);
+				m_asm.bind(endMiddleSteps);
 			}
 		}
 		else

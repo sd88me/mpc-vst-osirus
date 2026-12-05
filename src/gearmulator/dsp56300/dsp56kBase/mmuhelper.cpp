@@ -27,12 +27,18 @@ namespace dsp56k
 
 	void MmuHelper::releaseAll()
 	{
+#ifdef __linux__
+		// All replacements are inside the reservation. Release them and any
+		// untouched portions in one call, even if construction stopped early.
+		m_mappedRegions.clear();
+#else
 		// Unmap all mapped regions first, restoring individual placeholders
 		while (!m_mappedRegions.empty())
 		{
 			auto* addr = m_mappedRegions.begin()->first;
 			unmapRegion(addr);
 		}
+#endif
 
 #ifdef _WIN32
 		// After unmapping, each block is an independent placeholder created
@@ -149,7 +155,7 @@ namespace dsp56k
 		m_hBackingStore = InvalidHandle;
 	}
 
-	void* MmuHelper::mapRegion(const size_t _backingByteOffset, const size_t _byteSize, void* _targetAddr)
+	void* MmuHelper::mapRegion(const size_t _backingByteOffset, const size_t _byteSize, void* _targetAddr, bool)
 	{
 		if (m_usePlaceholders)
 		{
@@ -208,7 +214,7 @@ namespace dsp56k
 
 	uint8_t* MmuHelper::reserveAddressRange(const size_t _byteSize)
 	{
-		auto* ptr = mmap(nullptr, _byteSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, InvalidHandle, 0);
+		auto* ptr = mmap(nullptr, _byteSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, InvalidHandle, 0);
 		if (ptr == MAP_FAILED)
 		{
 			LOG("MmuHelper: mmap failed to reserve address range");
@@ -250,6 +256,8 @@ namespace dsp56k
 		if (ftruncate(fd, static_cast<off_t>(_byteSize)))
 		{
 			LOG("MmuHelper: Failed to ftruncate to size of " << _byteSize);
+			close(fd);
+			return false;
 		}
 
 		m_hBackingStore = fd;
@@ -265,13 +273,20 @@ namespace dsp56k
 		m_hBackingStore = InvalidHandle;
 	}
 
-	void* MmuHelper::mapRegion(const size_t _backingByteOffset, const size_t _byteSize, void* _targetAddr)
+	void* MmuHelper::mapRegion(const size_t _backingByteOffset, const size_t _byteSize, void* _targetAddr, const bool _scratch)
 	{
 		errno = 0;
-		auto* p = mmap(_targetAddr, _byteSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, m_hBackingStore, static_cast<off_t>(_backingByteOffset));
+		int protection = PROT_READ | PROT_WRITE;
+#ifdef __linux__
+		// A writable scratch view is faulted in by hosts using MCL_FUTURE.
+		if (_scratch)
+			protection = PROT_NONE;
+#endif
+		auto* p = mmap(_targetAddr, _byteSize, protection, MAP_SHARED | MAP_FIXED, m_hBackingStore, static_cast<off_t>(_backingByteOffset));
 		if (p == _targetAddr)
 		{
-			mlock(p, _byteSize);
+			if (!_scratch)
+				mlock(p, _byteSize);
 			m_mappedRegions.insert(std::make_pair(p, _byteSize));
 			return p;
 		}
@@ -279,6 +294,18 @@ namespace dsp56k
 		LOG("MmuHelper: Failed to create memory mapping, err " << errno << ", ptr=" << p << " but requested " << _targetAddr);
 		return nullptr;
 	}
+
+#ifdef __linux__
+	bool MmuHelper::makeSparseRangeAccessible(void* _addr, const size_t _byteSize)
+	{
+		// A host with MCL_FUTURE can mark PROT_NONE views as locked. Drop that
+		// lock before mprotect, otherwise enabling access populates every alias.
+		if (munlock(_addr, _byteSize) == 0 && mprotect(_addr, _byteSize, PROT_READ | PROT_WRITE) == 0)
+			return true;
+		LOG("MmuHelper: failed to enable sparse range, err " << errno);
+		return false;
+	}
+#endif
 
 	bool MmuHelper::unmapRegion(void* _addr)
 	{

@@ -3,12 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <vector>
-#include <array>
-#include <cstring> // memcpy
 
 #include "dsp56kBase/fastmath.h"
 #include "dsp56kBase/ringbuffer.h"
@@ -63,17 +62,8 @@ namespace dsp56k
 		{
 		public:
 			using Slot = TSlot;
-			using Data = std::array<Slot, MaxSlotsPerFrame>;
-
 			Frame() = default;
-			~Frame() = default;
-
-			Frame(const Frame&& _source) noexcept : m_slotCount(_source.m_slotCount)
-			{
-				_source.copyTo(*this);
-			}
-
-			Frame(const Frame& _source) : m_slotCount(_source.m_slotCount)
+			Frame(const Frame& _source)
 			{
 				_source.copyTo(*this);
 			}
@@ -84,29 +74,36 @@ namespace dsp56k
 				return *this;
 			}
 
-			Frame& operator = (Frame&& _source) noexcept
-			{
-				_source.copyTo(*this);
-				return *this;
-			}
-
-			const Slot& operator[](size_t _index) const			{ return m_data[_index]; }
-			Slot& operator[](size_t _index)						{ return m_data[_index]; }
+			const Slot& operator[](size_t _index) const { return _index < InlineSlots ? m_inline[_index] : m_extra[_index - InlineSlots]; }
+			Slot& operator[](size_t _index) { return _index < InlineSlots ? m_inline[_index] : m_extra[_index - InlineSlots]; }
 
 			[[nodiscard]] uint32_t size() const					{ return m_slotCount; }
 			bool empty() const									{ return 0 == size(); }
 			void clear()										{ m_slotCount = 0; }
-			void resize(const uint32_t _size)					{ m_slotCount = _size; }
+			void resize(const uint32_t _size)
+			{
+				assert(_size <= MaxSlotsPerFrame);
+				if (_size > InlineSlots && !m_extra)
+					m_extra.reset(new Slot[MaxSlotsPerFrame - InlineSlots]);
+				m_slotCount = _size;
+			}
 
 			void copyTo(Frame& _target) const
 			{
-				_target.m_slotCount = m_slotCount;
-
-				::memcpy(_target.m_data.data(), m_data.data(), sizeof(m_data[0]) * m_slotCount);
+				if (this == &_target)
+					return;
+				_target.resize(m_slotCount);
+				const auto inlineCount = std::min(m_slotCount, InlineSlots);
+				std::copy_n(m_inline.data(), inlineCount, _target.m_inline.data());
+				if (m_slotCount > InlineSlots)
+					std::copy_n(m_extra.get(), m_slotCount - InlineSlots, _target.m_extra.get());
 			}
 
 		private:
-			Data m_data;
+			static constexpr uint32_t InlineSlots = 2;
+			std::array<Slot, InlineSlots> m_inline;
+			// Retain storage when the same ring cell is reused for a wider frame.
+			std::unique_ptr<Slot[]> m_extra;
 			uint32_t m_slotCount = 0;
 		};
 
@@ -146,7 +143,7 @@ namespace dsp56k
 		void writeEmptyAudioIn(const size_t _len)
 		{
 			for (size_t i = 0; i < _len; ++i)
-				m_audioInputs.push_back({});
+				m_audioInputs.emplace_back([](auto& _queued) { _queued.clear(); });
 		}
 
 		template<typename T>
@@ -167,7 +164,7 @@ namespace dsp56k
 				{
 					// a latency increase on the input means to feed additional zeroes into it
 					m_audioInputs.waitNotFull();
-					m_audioInputs.push_back({});
+					m_audioInputs.emplace_back([](auto& _queued) { _queued.clear(); });
 
 					++m_latency;
 				}
@@ -180,6 +177,7 @@ namespace dsp56k
 				{
 					m_audioInputs.emplace_back([&](RxFrame& _frame)
 					{
+						_frame.clear();
 						_createRxFrame(s, _frame);
 					});
 				}
@@ -276,12 +274,20 @@ namespace dsp56k
 
 		const auto& getAudioInputs() const { return m_audioInputs; }
 		const auto& getAudioOutputs() const { return m_audioOutputs; }
-
 		auto& getAudioInputs() { return m_audioInputs; }
 		auto& getAudioOutputs() { return m_audioOutputs; }
 
+		void discardAudioOutput()
+		{
+			m_audioOutputs.pop_front([](const auto&) {});
+		}
+
 	public:
-		static constexpr uint32_t RingBufferSize = 8192 * 4;
+#ifdef DSP56K_AUDIO_RING_FRAMES
+		static constexpr uint32_t RingBufferSize = DSP56K_AUDIO_RING_FRAMES;
+#else
+		static constexpr uint32_t RingBufferSize = 4096;
+#endif
 
 	protected:
 		void readRXimpl(RxFrame& _values);

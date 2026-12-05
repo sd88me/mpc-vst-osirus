@@ -31,7 +31,7 @@ int main(int argc, char **argv)
     virusLib::DspSingle *d1 = nullptr, *d2 = nullptr;
     virusLib::Device::createDspInstances(d1, d2, *rom, 46875.0f);
     auto *mc = new virusLib::Microcontroller(*d1, *rom, false);
-    d1->getAudio().setCallback([&](dsp56k::Audio*) { mc->getMidiQueue(0).onAudioWritten(); }, 0);
+    d1->getAudio().setCallback([&](dsp56k::Audio*) { mc->getMidiQueue(0).onAudioWritten(); });
     virusLib::Device::bootDSPs(d1, d2, *rom, false);
 
     float l[CHUNK], r[CHUNK];

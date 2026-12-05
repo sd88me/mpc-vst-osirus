@@ -99,7 +99,8 @@ namespace dsp56k
 		perif[0]->setSymbols(m_disasm);
 		perif[1]->setSymbols(m_disasm);
 
-		clearOpcodeCache();
+		if constexpr(!g_useJIT)
+			clearOpcodeCache();
 
 		resetHW();
 	}
@@ -1153,7 +1154,7 @@ namespace dsp56k
 
 		const auto res = mem.set(MemArea_P, _offset, _value);
 
-		if (_offset < m_opcodeCache.size() && oldValue != _value)
+		if (_offset < mem.sizeP() && oldValue != _value)
 		{
 			notifyProgramMemWrite(_offset);
 			m_jit.notifyProgramMemWrite(_offset);
@@ -1680,7 +1681,7 @@ aar0=$000008 aar1=$000000 aar2=$000000 aar3=$000000
 
 	void DSP::op_Wait(const TWord)
 	{
-		while(m_pendingInterrupts.empty())
+		while(!m_terminate.load(std::memory_order_relaxed) && m_pendingInterrupts.empty())
 		{
 			auto delay = perif[0]->getTargetClock();
 

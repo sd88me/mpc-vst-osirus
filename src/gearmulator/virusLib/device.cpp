@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
+#include <thread>
 
 #include "dspMemoryPatches.h"
 
@@ -792,24 +794,21 @@ namespace virusLib
 		clock.setClockSource(dsp56k::EsaiClock::ClockSource::Cycles);
 	}
 
-	std::thread Device::bootDSP(DspSingle& _dsp, const ROMFile& _rom, const bool _createDebugger)
+	std::shared_ptr<const std::atomic<bool>> Device::bootDSP(DspSingle& _dsp, const ROMFile& _rom, const bool _createDebugger)
 	{
 		auto res = _rom.bootDSP(_dsp);
 		_dsp.startDSPThread(_createDebugger);
 		return res;
 	}
 
-	void Device::bootDSPs(DspSingle* _dspA, DspSingle* _dspB, const ROMFile& _rom, bool _createDebugger)
+	void Device::bootDSPs(DspSingle* _dspA, DspSingle* _dspB, const ROMFile& _rom, bool _createDebugger,
+		const std::atomic<bool>* _shutdown)
 	{
-		auto loader = bootDSP(*_dspA, _rom, _createDebugger);
-
-		if(_dspB)
-		{
-			auto loader2 = bootDSP(*_dspB, _rom, false);
-			loader2.join();
-		}
-
-		loader.join();
+		const auto readyA = bootDSP(*_dspA, _rom, _createDebugger);
+		const auto readyB = _dspB ? bootDSP(*_dspB, _rom, false) : nullptr;
+		while(!(_shutdown && _shutdown->load()) &&
+			(!readyA->load(std::memory_order_acquire) || (readyB && !readyB->load(std::memory_order_acquire))))
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
 //		applyDspMemoryPatches(_dspA, _dspB, _rom);
 	}

@@ -9,7 +9,10 @@ endif()
 
 # Everything hidden, no STB_GNU_UNIQUE symbols: osirus.so must be unloadable (glibc pins a DSO exporting a UNIQUE symbol
 # NODELETE) and export nothing but VSTPluginMain. build.sh merges the libraries below into one archive.
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden -fvisibility-inlines-hidden -fno-gnu-unique")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden -fvisibility-inlines-hidden")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-gnu-unique")
+endif()
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fvisibility=hidden")
 
 # gearmulator pieces the Virus emulation needs (vendored in src/gearmulator, see src/VENDORED.md)
@@ -21,6 +24,11 @@ add_subdirectory(${GM}/dsp56300/asmjit ${CMAKE_BINARY_DIR}/asmjit)
 add_subdirectory(${GM}/dsp56300/vtuneSdk ${CMAKE_BINARY_DIR}/vtuneSdk)
 add_subdirectory(${GM}/dsp56300/dsp56kBase ${CMAKE_BINARY_DIR}/dsp56kBase)
 add_subdirectory(${GM}/dsp56300/dsp56kEmu ${CMAKE_BINARY_DIR}/dsp56kEmu)
+set(OSIRUS_AUDIO_RING_FRAMES 1024 CACHE STRING "DSP audio frames per ring (1024 or 4096)")
+if(NOT OSIRUS_AUDIO_RING_FRAMES MATCHES "^(1024|4096)$")
+  message(FATAL_ERROR "OSIRUS_AUDIO_RING_FRAMES must be 1024 or 4096")
+endif()
+target_compile_definitions(dsp56kEmu PUBLIC DSP56K_AUDIO_RING_FRAMES=${OSIRUS_AUDIO_RING_FRAMES})
 add_subdirectory(${GM}/baseLib ${CMAKE_BINARY_DIR}/baseLib)
 add_subdirectory(${GM}/libresample ${CMAKE_BINARY_DIR}/libresample)
 add_subdirectory(${GM}/synthLib ${CMAKE_BINARY_DIR}/synthLib)
@@ -41,6 +49,9 @@ target_link_libraries(osirus_dsp PUBLIC virusLib synthLib baseLib)
 
 add_executable(osirus_engine_test test/engine_test.cpp)
 target_link_libraries(osirus_engine_test PRIVATE osirus_dsp)
+
+add_executable(osirus_midi_clock_test test/midi_clock_test.cpp)
+target_include_directories(osirus_midi_clock_test PRIVATE src/dsp ${GM})
 
 add_executable(osirus_romcheck test/romcheck.cpp)
 target_link_libraries(osirus_romcheck PRIVATE osirus_dsp)

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <vector>
 #include <thread>
 #include <cstring>	// memcpy
@@ -75,16 +76,16 @@ Microcontroller::Microcontroller(DspSingle& _dsp, const ROMFile& _romFile, bool 
 	
 	bool failed = false;
 
-	// read all singles from ROM and copy first ROM banks to RAM banks
+	// Validate the bank contents in ROM order. Only the writable banks need copies.
 	for(uint32_t b=0; b<128 && !failed; ++b)
 	{
-		std::vector<TPreset> singles;
-
 		const auto bank = b >= g_singleRamBankCount ? b - g_singleRamBankCount : b;
+		SingleBank singles{bank, 0, {}};
+		const bool writable = m_singleBanks.size() < g_singleRamBankCount;
 
 		for(uint32_t p=0; p<m_rom.getPresetsPerBank(); ++p)
 		{
-			TPreset single;
+			TPreset single{};
 			if(!m_rom.getSingle(bank, p, single))
 				break;
 
@@ -94,24 +95,19 @@ Microcontroller::Microcontroller(DspSingle& _dsp, const ROMFile& _romFile, bool 
 				break;
 			}
 
-			singles.emplace_back(single);
+			if(writable)
+				singles.writablePresets.emplace_back(single);
+			++singles.presetCount;
 		}
-
-		if(!singles.empty())
-			m_singles.emplace_back(std::move(singles));
+		if(singles.presetCount != 0)
+			m_singleBanks.emplace_back(std::move(singles));
 	}
 
-	if(!m_singles.empty())
+	if(!m_singleBanks.empty())
 	{
-		const auto& singles = m_singles[0];
-
-		if(!singles.empty())
-		{
-			m_singleEditBuffer = singles[0];
-
-			for(auto i=0; i<static_cast<int>(std::min(singles.size(), m_singleEditBuffers.size())); ++i)
-				m_singleEditBuffers[i] = singles[i];
-		}
+		const auto& singles = m_singleBanks.front().writablePresets;
+		m_singleEditBuffer = singles.front();
+		std::copy_n(singles.begin(), std::min(singles.size(), m_singleEditBuffers.size()), m_singleEditBuffers.begin());
 	}
 
 	m_pendingInput.reserve(64);
@@ -314,8 +310,8 @@ bool Microcontroller::sendPreset(const uint8_t program, const TPreset& preset, c
 
 	if(m_loadingState || waitingForPresetReceiveConfirmation())
 	{
-		LOG("Preset queued: " << (isMulti ? "Multi" : "Single") << " program " << static_cast<int>(program) << " (loading=" << m_loadingState << " waitingConfirm=" << waitingForPresetReceiveConfirmation() << " queueSize=" << m_pendingPresetWrites.size() << ")");
-
+		// Preset transfers may run on the audio producer with m_mutex held.
+		// Writing to stdout here can block audio across instances.
 		// if we write a multi or a multi mode single, remove a pending single for single mode
 		// If we write a single-mode single, remove all multi-related pending writes
 		const auto multiRelated = isMulti || program != SINGLE;
@@ -367,8 +363,6 @@ bool Microcontroller::sendPreset(const uint8_t program, const TPreset& preset, c
 			single[128 + g_arpModeParamTI] = firmwareArpMode(PAGE_B, g_arpModeParamTI, single[128 + g_arpModeParamTI]);
 		m_hdi08.writeRX(presetToDSPWords(single, false));
 	}
-
-	LOG("Send to DSP: " << (isMulti ? "Multi" : "Single") << " to program " << static_cast<int>(program));
 
 	for (auto& parser : m_hdi08TxParsers)
 		parser.waitForPreset(isMulti ? m_rom.getMultiPresetSize() : m_rom.getSinglePresetSize());
@@ -727,10 +721,10 @@ bool Microcontroller::sendSysex(const synthLib::SysexBuffer& _data, std::vector<
 
 		const auto bankIndex = toArrayIndex(_bank);
 
-		if(bankIndex < m_singles.size())
+		if(bankIndex < m_singleBanks.size())
 		{
 			// eat this, host, whoever you are. 128 single packets
-			for(uint8_t i=0; i<m_singles[bankIndex].size(); ++i)
+			for(uint8_t i=0; i<m_singleBanks[bankIndex].presetCount; ++i)
 			{
 				TPreset data;
 				const auto res = requestSingle(_bank, i, data);
@@ -1068,15 +1062,22 @@ bool Microcontroller::getSingle(BankNumber _bank, uint32_t _preset, TPreset& _re
 
 	const auto bank = toArrayIndex(_bank);
 	
-	if(bank >= m_singles.size())
+	if(bank >= m_singleBanks.size())
 		return false;
 
-	const auto& s = m_singles[bank];
-	
-	if(_preset >= s.size())
+	const auto& singles = m_singleBanks[bank];
+	if(_preset >= singles.presetCount)
 		return false;
 
-	_result = s[_preset];
+	if(!singles.writablePresets.empty())
+	{
+		_result = singles.writablePresets[_preset];
+		return true;
+	}
+
+	if(!m_rom.getSingle(singles.romIndex, _preset, _result))
+		return false;
+	std::fill(_result.begin() + m_rom.getSinglePresetSize(), _result.end(), 0);
 	return true;
 }
 
@@ -1100,6 +1101,30 @@ bool Microcontroller::requestMulti(BankNumber _bank, uint8_t _program, TPreset& 
 
 	// Load from flash
 	_data = m_multis[_program];
+	return true;
+}
+
+bool Microcontroller::peekSingleEditBuffer(TPreset& _data) const
+{
+	// Move/schwung: copy the cached single-edit-buffer under the mutex, without
+	// requestSingle(EditBuffer)'s receiveUpgradedPreset() call. That side effect
+	// reads/clears the shared HDI08 TX parser and, when driven every few blocks by
+	// the autosave refresh on the emu-loop thread, races the audio thread feeding the
+	// same parser via m_hdi08.exec() (which runs outside the mutex) and can latch the
+	// preset-receive confirmation permanently. This read-only copy keeps the autosave's
+	// current-single fresh while leaving the parser untouched.
+	std::lock_guard lock(m_mutex);
+	_data = m_singleEditBuffer;
+	// MPC edits are queued behind preset confirmation. Include them in a save
+	// even when the paused DSP has no more frames in which to confirm the preset.
+	for (const auto& pending : m_pendingInput)
+	{
+		const auto& event = pending.ev;
+		const auto& sysex = event.sysex;
+		if (event.source == MidiEventSource::Editor && sysex.size() == 11 &&
+			(sysex[6] == PAGE_A || sysex[6] == PAGE_B) && sysex[7] == 0)
+			applyToSingleEditBuffer(_data, static_cast<Page>(sysex[6]), sysex[8], sysex[9]);
+	}
 	return true;
 }
 
@@ -1132,13 +1157,14 @@ bool Microcontroller::writeSingle(BankNumber _bank, uint8_t _program, const TPre
 	{
 		const auto bank = toArrayIndex(_bank);
 
-		if(bank >= m_singles.size() || bank >= g_singleRamBankCount)
+		if(bank >= m_singleBanks.size() || bank >= g_singleRamBankCount)
 			return true;	// out of range
 
-		if(_program >= m_singles[bank].size())
+		auto& singles = m_singleBanks[bank].writablePresets;
+		if(_program >= singles.size())
 			return true;	// out of range
 
-		m_singles[bank][_program] = _data;
+		singles[_program] = _data;
 
 		return true;
 	}
@@ -1146,10 +1172,23 @@ bool Microcontroller::writeSingle(BankNumber _bank, uint8_t _program, const TPre
 	if(_program >= m_singleEditBuffers.size() && _program != SINGLE)
 		return false;
 
-	LOG("Loading Single " << ROMFile::getSingleName(_data) << " to part " << static_cast<int>(_program));
-
 	// Send to DSP
 	return sendPreset(_program, _data, false);
+}
+
+bool Microcontroller::loadMpcSingle(const TPreset& _data)
+{
+	std::lock_guard lock(m_mutex);
+	if (!isValid(_data, false))
+		return false;
+
+	// The MPC editor loads a new single directly. Deferred knob edits belong
+	// to the previous single; retain other pending MIDI in its original order.
+	m_pendingInput.erase(std::remove_if(m_pendingInput.begin(), m_pendingInput.end(), [](const auto& input)
+	{
+		return input.ev.source == MidiEventSource::Editor;
+	}), m_pendingInput.end());
+	return writeSingle(BankNumber::EditBuffer, SINGLE, _data);
 }
 
 bool Microcontroller::writeMulti(BankNumber _bank, uint8_t _program, const TPreset& _data)
@@ -1168,8 +1207,6 @@ bool Microcontroller::writeMulti(BankNumber _bank, uint8_t _program, const TPres
 		return true;
 	}
 
-	LOG("Loading Multi " << ROMFile::getMultiName(_data));
-
 	// Convert array of uint8_t to vector of 24bit TWord
 	return sendPreset(_program, _data, true);
 }
@@ -1178,7 +1215,9 @@ bool Microcontroller::partBankSelect(const uint8_t _part, const uint8_t _value, 
 {
 	if(_part == SINGLE)
 	{
-		const auto bankIndex = static_cast<uint8_t>(toArrayIndex(fromMidiByte(_value)) % m_singles.size());
+		if(m_singleBanks.empty())
+			return false;
+		const auto bankIndex = static_cast<uint8_t>(toArrayIndex(fromMidiByte(_value)) % m_singleBanks.size());
 		m_currentBank = bankIndex;
 		return true;
 	}
@@ -1264,8 +1303,6 @@ void Microcontroller::process()
 
 	const auto preset = m_pendingPresetWrites.front();
 	m_pendingPresetWrites.pop_front();
-
-	LOG("Dequeuing pending preset: " << (preset.isMulti ? "Multi" : "Single") << " program " << static_cast<int>(preset.program) << " (remaining=" << m_pendingPresetWrites.size() << ")");
 
 	// The edit buffer, which sendPreset() set when it queued the preset. A parameter change that a state restore applies
 	// behind its presets changed it since, and would be lost with a copy taken then (BUG-10568). Any other one waits in
@@ -1399,7 +1436,8 @@ void Microcontroller::readMidiOut(std::vector<synthLib::SMidiEvent>& _midiOut)
 	// what the DSP sent back of the preset it took is the edit buffer, before anything that came after it applies
 	receiveUpgradedPreset();
 
-	if (!m_pendingInput.empty())
+	// Leave the queue in place while the DSP is still receiving a preset.
+	if (!m_pendingInput.empty() && !presetWriteInProgress())
 	{
 		// taken out of the queue, so that what runs now does not wait behind itself. A preset write it starts stops
 		// the rest, which goes back
@@ -1631,12 +1669,7 @@ void Microcontroller::receiveUpgradedPreset()
 		return;
 
 	if (m_sentPresetProgram == 0xff)
-	{
-		LOG("Ignoring upgraded preset as it became obsolete");
 		return;
-	}
-
-	LOG("Replacing edit buffer for " << (m_sentPresetIsMulti ? "multi" : "single") << " program " << static_cast<int>(m_sentPresetProgram) << " with upgraded preset");
 
 	auto copyTo = [&upgradedPreset, this](TPreset& _preset)
 	{

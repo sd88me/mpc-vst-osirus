@@ -3,6 +3,11 @@
 #ifndef __ANDROID__
 
 #include <algorithm>
+#ifdef __linux__
+#include <cerrno>
+#include <sys/mman.h>
+#include "dsp56kBase/logging.h"
+#endif
 
 #include "types.h"
 #include "memory.h"
@@ -163,13 +168,17 @@ namespace dsp56k
 		backingByteOffset += externalAreaSize * sizeof(TWord);
 
 		auto actualDspAddress = _externalMemAddress + externalAreaSize;
+#ifdef __linux__
+		const TWord scratchBytes = (totalDspAreaSize - actualDspAddress) * sizeof(TWord);
+		TWord* const scratchStarts[] = {hostPtrX, hostPtrY, hostPtrP};
+#endif
 		while(actualDspAddress < totalDspAreaSize)
 		{
 			auto size = std::min(totalDspAreaSize - actualDspAddress, invalidDspMemoryBlockSize);
 
-			const auto px = m_mmu.mapRegion(backingByteOffset, size * sizeof(TWord), hostPtrX);
-			const auto py = m_mmu.mapRegion(backingByteOffset, size * sizeof(TWord), hostPtrY);
-			const auto pp = m_mmu.mapRegion(backingByteOffset, size * sizeof(TWord), hostPtrP);
+			const auto px = m_mmu.mapRegion(backingByteOffset, size * sizeof(TWord), hostPtrX, true);
+			const auto py = m_mmu.mapRegion(backingByteOffset, size * sizeof(TWord), hostPtrY, true);
+			const auto pp = m_mmu.mapRegion(backingByteOffset, size * sizeof(TWord), hostPtrP, true);
 
 			if(!px || !py || !pp)
 				return;
@@ -180,6 +189,24 @@ namespace dsp56k
 
 			actualDspAddress += invalidDspMemoryBlockSize;
 		}
+
+#ifdef __linux__
+		if(scratchBytes)
+		{
+			for(auto* start : scratchStarts)
+			{
+				// The MPC host can lock future mappings. Drop that lock before
+				// making the scratch aliases accessible so unused pages stay sparse.
+				if(munlock(start, scratchBytes) != 0)
+					LOG("Failed to unlock DSP scratch memory, err=" << errno);
+				if(mprotect(start, scratchBytes, PROT_READ | PROT_WRITE) != 0)
+				{
+					LOG("Failed to enable DSP scratch memory, err=" << errno);
+					return;
+				}
+			}
+		}
+#endif
 
 		// test if its working
 
