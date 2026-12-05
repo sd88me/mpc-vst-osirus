@@ -12,7 +12,7 @@ namespace fastcores {
 
 // On a heterogeneous MPC, leave the last fast core to MPC's audio thread.
 // Respect the affinity inherited from the host. On a homogeneous CPU, let Linux schedule the threads.
-inline std::vector<int> usable()
+inline std::vector<int> usable(int& spare, bool allowSpareDsp, std::vector<int>& efficiency)
 {
     cpu_set_t allowed;
     if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return {};
@@ -32,12 +32,18 @@ inline std::vector<int> usable()
         if (best && freq != best) mixed = true;
         if (freq > best) {
             best = freq;
+            for (int previous : fast)
+                if (CPU_ISSET(previous, &allowed)) efficiency.push_back(previous);
             fast.clear();
         }
         if (freq == best) fast.push_back(core);
+        else if (CPU_ISSET(core, &allowed)) efficiency.push_back(core);
     }
     if (!mixed) return {};
-    if (fast.size() >= 3) fast.pop_back();
+    if (fast.size() >= 3) {
+        if (allowSpareDsp && CPU_ISSET(fast.back(), &allowed)) spare = fast.back();
+        fast.pop_back();
+    }
     for (auto it = fast.begin(); it != fast.end();) {
         if (CPU_ISSET(*it, &allowed)) ++it;
         else it = fast.erase(it);
@@ -55,7 +61,7 @@ inline bool pin(pthread_t thread, int core)
 
 class Placement {
 public:
-    Placement()
+    explicit Placement(bool allowSpareDsp) : cores(usable(spare, allowSpareDsp, efficiency))
     {
         if (cores.empty()) return;
         cpu_set_t set;
@@ -83,9 +89,12 @@ public:
         size_t slot = 0;
         for (size_t index = 1; index < cores.size(); ++index)
             if (users[cores[index]] < users[cores[slot]]) slot = index;
-        if (!pin(dsp, cores[slot])) return false;
+        int assigned = cores[slot];
+        if (spare >= 0 && cores.size() >= 3 && users[assigned] > 0 && users[spare] == 0)
+            assigned = spare;
+        if (!pin(dsp, assigned)) return false;
         active.push_back(this);
-        dspCore = cores[slot];
+        dspCore = assigned;
         ++users[dspCore];
         placeEmulators();
         return true;
@@ -94,24 +103,38 @@ public:
 private:
     static void placeEmulators()
     {
+        std::array<unsigned, CPU_SETSIZE> emulatorUsers{};
         for (auto* instance : active) {
+            const int spare = instance->spare;
+            const bool overflow = spare >= 0 && users[spare] > 0;
             int best = -1;
-            // Use a spare core when there is one, and prefer the highest allowed
-            // core on a tie, since DSP assignments start at the other end.
-            for (auto it = instance->cores.rbegin(); it != instance->cores.rend(); ++it) {
-                const int core = *it;
-                if (core != instance->dspCore && (best < 0 || users[core] < users[best]))
-                    best = core;
+            if (overflow && !instance->efficiency.empty()) {
+                // Keep the four fast cores available for DSP work. The fourth
+                // DSP already shares its core with the MPC audio thread.
+                best = *std::min_element(instance->efficiency.begin(), instance->efficiency.end(),
+                    [&](int a, int b) { return emulatorUsers[a] < emulatorUsers[b]; });
+            } else {
+                if (overflow && spare != instance->dspCore) best = spare;
+                for (auto it = instance->cores.rbegin(); it != instance->cores.rend(); ++it) {
+                    const int core = *it;
+                    if (core != instance->dspCore && (best < 0 || users[core] < users[best] ||
+                        (overflow && users[core] == users[best] && emulatorUsers[core] < emulatorUsers[best])))
+                        best = core;
+                }
             }
             if (best >= 0 && best != instance->emulatorCore && pin(instance->emulator, best))
                 instance->emulatorCore = best;
+            if (overflow && instance->emulatorCore >= 0)
+                ++emulatorUsers[instance->emulatorCore];
         }
     }
 
     inline static std::mutex mutex;
     inline static std::array<unsigned, CPU_SETSIZE> users{};
     inline static std::vector<Placement*> active;
-    std::vector<int> cores = usable();
+    int spare = -1;
+    std::vector<int> efficiency;
+    std::vector<int> cores;
     const pthread_t emulator = pthread_self();
     int dspCore = -1;
     int emulatorCore = -1;

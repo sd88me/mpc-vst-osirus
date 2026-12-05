@@ -64,6 +64,7 @@
 #include "mpc_offline_midi.h"
 #include "program_selection.h"
 #include "boot_file_cache.h"
+#include "performance_trace.h"
 
 /* Plugin API v2 (inline definitions to avoid path issues) */
 extern "C" {
@@ -112,15 +113,22 @@ typedef struct plugin_api_v2 {
 #define HEADROOM_CC7        100
 #define HEADROOM_MAKEUP     1.9f
 #define MIDI_FIFO_SIZE      4096  /* bytes */
-// Keep the startup reserve during live playback so a burst of host callbacks
-// can be served after the first note release, without a larger ring.
-static constexpr int liveReserve = 768;
+// Keep the startup reserve throughout live playback, including after note release.
+#ifndef OSIRUS_LIVE_RESERVE_FRAMES
+#if defined(__aarch64__)
+#define OSIRUS_LIVE_RESERVE_FRAMES 1152
+#else
+#define OSIRUS_LIVE_RESERVE_FRAMES 768
+#endif
+#endif
+static constexpr int liveReserve = OSIRUS_LIVE_RESERVE_FRAMES;
 static constexpr int offlineRenderChunk = 512;
 static constexpr int resampleMaxOut = EMU_CHUNK + 4;
 // The producer stops at the reserve or the offline request, plus at most one chunk.
-static constexpr int AUDIO_RING_SIZE = 1024;
+static constexpr int AUDIO_RING_SIZE = liveReserve <= 768 ? 1024 : 2048;
 #define VIRUS_STATE_VERSION 3
 
+static_assert(liveReserve == 768 || liveReserve == 1152 || liveReserve == 1536, "Unsupported live reserve");
 static_assert(liveReserve % EMU_CHUNK == 0, "The startup prefill writes whole chunks");
 static_assert(std::max(liveReserve, offlineRenderChunk) + resampleMaxOut < AUDIO_RING_SIZE,
               "The stereo ring must hold both reserves and the final producer chunk");
@@ -657,6 +665,8 @@ struct user_bank_info_t {
  * ===================================================================== */
 
 struct virus_shm_t {
+    std::unique_ptr<osirus::PerformanceTrace> perfTrace;
+
     /* Audio ring buffer (child writes, parent reads) */
     int16_t audio_ring[AUDIO_RING_SIZE * 2];
     std::atomic<int> ring_read{0};
@@ -740,7 +750,7 @@ struct virus_shm_t {
     volatile int64_t prof_process_us_total;
     volatile int prof_process_max_us;
     volatile float prof_peak_level;
-    volatile int prof_ring_min;
+    volatile int prof_ring_min = AUDIO_RING_SIZE;
     volatile int64_t prof_start_us;
 
     /* Module directory (set before the emulator thread starts) */
@@ -1745,7 +1755,7 @@ static std::shared_ptr<const virusLib::ROMFile> child_load_rom(
 static void child_main_impl(virus_shm_t *shm) {
     if (shm->child_shutdown) return;
     t_shm = shm;
-    fastcores::Placement placement;
+    fastcores::Placement placement(liveReserve == 1152);
     tune_emu_thread();
     vlog("[child] started");
 
@@ -2055,6 +2065,7 @@ static void child_main_impl(virus_shm_t *shm) {
             if (shm->child_shutdown) break;
 
             /* Wait for DSP to produce enough frames */
+            const auto waitStart = shm->perfTrace ? now_us() : 0;
             audio_sem.wait();
             if (shm->child_shutdown) break;
 
@@ -2118,6 +2129,9 @@ static void child_main_impl(virus_shm_t *shm) {
             if (shm_ring_free(shm) < out_count) continue;
             write_audio_ring(shm, resampled, out_count);
             framesProduced += out_count;
+            if (shm->perfTrace)
+                shm->perfTrace->emulator({now_us(), osirus::PerformanceTrace::Produce, out_count,
+                                          shm_ring_available(shm), static_cast<int>(t0 - waitStart), static_cast<int>(dt)});
         }
     }
 
@@ -2219,7 +2233,7 @@ static void kill_child_and_reset(virus_instance_t *inst) {
     shm->prof_process_us_total = 0;
     shm->prof_process_max_us = 0;
     shm->prof_peak_level = 0.0f;
-    shm->prof_ring_min = 0;
+    shm->prof_ring_min = AUDIO_RING_SIZE;
     shm->dsp_clock_applied = 0;
     /* A4: drop the previous child's single. It belonged to the OLD ROM/child; leaving
      * it valid lets a get_state in the restart window serialize stale bytes under the
@@ -2324,6 +2338,11 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
         ++g_active_instances;
     }
     strncpy((char*)inst->shm->module_dir, module_dir, sizeof(inst->shm->module_dir) - 1);
+    try {
+        inst->shm->perfTrace = osirus::PerformanceTrace::open(module_dir);
+    } catch (const std::bad_alloc&) {
+        // A diagnostic allocation must not prevent the instrument from loading.
+    }
     for (int i = 0; i < 128; i++) inst->held_note[i] = -1;  /* no notes held yet */
 
     /* Set default CC values (Virus Page A indices) */
@@ -3526,7 +3545,8 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         int blocks = shm->emu_blocks > 0 ? shm->emu_blocks : 1;
         return snprintf(buf, buf_len,
             "buf=%d min=%d ur=%d blk=%d proc_avg=%lld proc_max=%d peak=%.2f emu=%d reserve=%d",
-            avail, shm->prof_ring_min, shm->underrun_count.load(std::memory_order_relaxed), shm->emu_blocks,
+            avail, shm->prof_ring_min == AUDIO_RING_SIZE ? 0 : shm->prof_ring_min,
+            shm->underrun_count.load(std::memory_order_relaxed), shm->emu_blocks,
             (long long)(shm->prof_process_us_total / blocks),
             shm->prof_process_max_us,
             (double)shm->prof_peak_level,
@@ -3841,7 +3861,9 @@ static void render_block(void *instance, int16_t *out, int frames, bool offline)
     const int rd = shm->ring_read.load(std::memory_order_relaxed);
     const int wr = shm->ring_write.load(std::memory_order_acquire);
     const int avail = (wr - rd + AUDIO_RING_SIZE) % AUDIO_RING_SIZE;
-    if (shm->prof_ring_min == 0 || avail < shm->prof_ring_min)
+    if (shm->perfTrace)
+        shm->perfTrace->audio({now_us(), osirus::PerformanceTrace::Render, frames, avail, offline});
+    if (avail < shm->prof_ring_min)
         shm->prof_ring_min = avail;
     const int to_read = std::min(avail, frames);
     if (to_read > 0) {
@@ -3887,6 +3909,22 @@ static void render_block(void *instance, int16_t *out, int frames, bool offline)
 
 static void v2_render_block(void *instance, int16_t *out, int frames) {
     render_block(instance, out, frames, false);
+}
+
+bool osirus_performance_trace_enabled(void* instance) {
+    return static_cast<bool>(static_cast<virus_instance_t*>(instance)->shm->perfTrace);
+}
+
+void osirus_trace_callback(void* instance, int frames, int midiEvents, bool offline, double engineStep) {
+    const auto& trace = static_cast<virus_instance_t*>(instance)->shm->perfTrace;
+    if (trace)
+        trace->audio({now_us(), osirus::PerformanceTrace::Callback, frames, midiEvents, offline,
+                      static_cast<int>(std::lround(44100.0 / engineStep))});
+}
+
+void osirus_flush_performance_trace(void* instance) {
+    const auto& trace = static_cast<virus_instance_t*>(instance)->shm->perfTrace;
+    if (trace) trace->flush();
 }
 
 void osirus_render_offline(void *instance, int16_t *out, int frames) {

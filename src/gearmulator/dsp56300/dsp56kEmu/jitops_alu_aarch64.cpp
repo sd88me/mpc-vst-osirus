@@ -568,10 +568,9 @@ namespace dsp56k
 
 		m_asm.ubfx(carry, m_dspRegs.getSR(JitDspRegs::Read), asmjit::Imm(CCRB_C), 1);
 
-		const auto loopIteration = [&](bool _needsTestAlu, bool _updateCCR)
+		const auto loopIteration = [&](bool _updateCCR, bool _saveCarry)
 		{
-			if (_needsTestAlu)
-				m_asm.tst(alu, alu);
+			m_asm.tst(alu, alu);
 			m_asm.cneg(s, r64(sPos), asmjit::arm::CondCode::kNotSign);
 
 			// One division step is alu = alu*2 + carry + s, and each step depends on the previous one, so
@@ -585,7 +584,7 @@ namespace dsp56k
 			// C is set if bit 55 of the result is cleared
 			if (_updateCCR)
 				ccr_update(CCRB_C, asmjit::arm::CondCode::kNotSign);
-			else
+			else if (_saveCarry)
 				m_asm.cset(carry, asmjit::arm::CondCode::kNotSign);
 		};
 
@@ -677,7 +676,9 @@ namespace dsp56k
 		{
 			if(_iterationCount > 1)
 			{
-				loopIteration(true, false);							// carry comes from SR
+				// Only the first step reads the carry from SR. The following
+				// unrolled steps choose both the addend and carry from the sign.
+				loopIteration(false, false);
 				const auto endMiddleSteps = m_asm.newLabel();
 				if (_iterationCount >= 12)
 				{
@@ -693,11 +694,12 @@ namespace dsp56k
 					m_asm.add(s, alu, r64(sPos));
 					m_asm.lsr(carry, s.get(), asmjit::Imm(width + g_aluBitOffset));
 					m_asm.cbnz(carry, regular);
-					m_asm.ubfx(carry, s.get(), asmjit::Imm(width - shift + g_aluBitOffset), asmjit::Imm(shift));
-					if constexpr(g_aluBitOffset != 0)
-						m_asm.lsl(carry, carry, asmjit::Imm(g_aluBitOffset));
-					m_asm.ubfx(s, s.get(), asmjit::Imm(g_aluBitOffset), asmjit::Imm(width - shift));
-					m_asm.orr(alu, carry.get(), s.get(), asmjit::arm::lsl(shift + g_aluBitOffset));
+					static_assert(g_aluBitOffset <= 12 - 2);
+					// Merge the wrapped bits in word coordinates, then truncate
+					// and restore accumulator alignment with one bitfield insert.
+					m_asm.lsr(carry, s.get(), asmjit::Imm(width - shift + g_aluBitOffset));
+					m_asm.orr(alu, carry.get(), s.get(), asmjit::arm::lsl(shift - g_aluBitOffset));
+					m_asm.ubfiz(alu, alu, asmjit::Imm(g_aluBitOffset), asmjit::Imm(width));
 					m_asm.sub(alu, r64(sPos));
 					m_asm.jmp(endMiddleSteps);
 					m_asm.bind(regular);
@@ -713,7 +715,7 @@ namespace dsp56k
 			m_asm.mov(lc, asmjit::Imm(_iterationCount - 1));
 			const auto start = m_asm.newLabel();
 			m_asm.bind(start);
-			loopIteration(true, false);
+			loopIteration(false, true);
 			m_asm.subs(lc, lc, asmjit::Imm(1));
 			m_asm.jnz(start);
 		}
@@ -723,7 +725,7 @@ namespace dsp56k
 		if(_iterationCount > 1)
 			loopIterationInvariant(true, true);
 		else
-			loopIteration(true, true);
+			loopIteration(true, false);
 
 		if (hasFastPath)
 			m_asm.bind(fastPathEnd);

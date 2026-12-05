@@ -32,6 +32,9 @@ void osirus_render_offline(void* instance, int16_t* output, int frames);
 void osirus_begin_offline_block(void* instance, double engineOffset, bool musical);
 void osirus_end_offline(void* instance);
 void osirus_offline_midi(void* instance, const uint8_t* midi, int size, double blockOffset);
+bool osirus_performance_trace_enabled(void* instance);
+void osirus_trace_callback(void* instance, int frames, int midiEvents, bool offline, double engineStep);
+void osirus_flush_performance_trace(void* instance);
 void osirus_song_pos(void* instance, double ppq, double bpm, int playing, int frames,
                      double hostSampleRate, double engineOffset);
 #include "params_gen.h"
@@ -171,6 +174,7 @@ public:
         }
         eng_ = mpc_engine();
         inst_ = eng_->create(dataDir_.c_str());
+        tracePerformance_ = inst_ && osirus_performance_trace_enabled(inst_);
         for (int i = 0; i < kFavSlots; ++i) addProgram((std::to_string(i + 1) + " --").c_str(), {});
         worker_ = std::thread(&OsirusPlugin::workerMain, this);
     }
@@ -211,6 +215,7 @@ public:
         const bool observe = level == 0 && bounce_.observing();
         const bool burst = observe && bounce_.begin(bounceTime(), static_cast<int64_t>(1.e9 * ctx.numFrames * step_ / kEngineRate));
         const bool offline = burst || level == kVstOfflineProcessLevel;
+        if (tracePerformance_) osirus_trace_callback(inst_, ctx.numFrames, ctx.numMidiEvents, offline, step_);
         const auto render = offline ? &osirus_render_offline : eng_->render;
         float* L = ctx.outputs[0];
         float* R = ctx.numOutputs > 1 ? ctx.outputs[1] : nullptr;
@@ -605,6 +610,8 @@ private:
         return workerWake_.exchange(0, std::memory_order_acq_rel) == 1;
     }
 
+    bool tracePerformance_ = false;
+
     void workerMain()
     {
         pthread_setname_np(pthread_self(), "Osirus UI");
@@ -621,6 +628,7 @@ private:
             const long long now = nowMs();
             if (input) activeUntil = now + activeWindowMs;
             if (tickOnce(false, now < activeUntil)) activeUntil = now + activeWindowMs;
+            if (tracePerformance_) osirus_flush_performance_trace(inst_);
             lastTick = std::chrono::steady_clock::now();
         }
     }
