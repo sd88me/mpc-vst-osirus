@@ -26,7 +26,12 @@ namespace dsp56k
 		const auto& mem = _jit.dsp().memory();
 		const auto pSize = mem.sizeP();
 
-		m_jitFuncs.init(pSize, &funcCreate);
+#ifdef OSIRUS_JIT_DISPATCH_BLOCK_ENTRIES
+		constexpr size_t blockEntries = OSIRUS_JIT_DISPATCH_BLOCK_ENTRIES;
+#else
+		constexpr size_t blockEntries = 16384;
+#endif
+		m_jitFuncs.init(pSize, &funcCreate, blockEntries, "dspj");
 		m_jitFuncs.setResizedCallback([this]() { onFuncsResized(); });
 
 		if(_usedFuncSize)

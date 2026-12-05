@@ -47,7 +47,7 @@ namespace dsp56k
 		// _fillFunc: function to fill blocks with default values (called with pointer and count)
 		// _blockSize: number of elements per MMU block (must be power of 2, ignored in non-MMU mode)
 		// Returns true if MMU mode is active, false if using fallback
-		bool init(size_t _maxSize, FillFunc _fillFunc, size_t _blockSize = 16384)
+		bool init(size_t _maxSize, FillFunc _fillFunc, size_t _blockSize = 16384, const char* _prefix = "dsp_")
 		{
 			m_fillFunc = std::move(_fillFunc);
 			m_maxSize = _maxSize;
@@ -80,7 +80,7 @@ namespace dsp56k
 			const auto blockBytes = _blockSize * sizeof(T);
 			const auto backingBytes = (m_numBlocks + 1) * blockBytes;
 
-			if (!m_mmu.createBackingStore(backingBytes))
+			if (!m_mmu.createBackingStore(backingBytes, _prefix))
 			{
 				m_mmu.releaseAll();
 				return initFallback();
@@ -122,13 +122,13 @@ namespace dsp56k
 		}
 
 		// Convenience: initialize with a default value (requires T to be copyable)
-		bool init(size_t _maxSize, const T& _defaultValue, size_t _blockSize = 16384)
+		bool init(size_t _maxSize, const T& _defaultValue, size_t _blockSize = 16384, const char* _prefix = "dsp_")
 		{
 			return init(_maxSize, [_defaultValue](T* _ptr, size_t _count)
 			{
 				for (size_t i = 0; i < _count; ++i)
 					_ptr[i] = _defaultValue;
-			}, _blockSize);
+			}, _blockSize, _prefix);
 		}
 
 		// Access — no bounds check, raw array speed

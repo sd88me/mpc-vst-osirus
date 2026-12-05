@@ -37,13 +37,16 @@ namespace virusLib
 		return roms;
 	}
 
-	std::vector<ROMLoader::CatalogEntry> ROMLoader::catalog(const std::string& _path, const DeviceModel _model)
+	std::vector<ROMLoader::CatalogEntry> ROMLoader::catalog(const std::string& _path, const DeviceModel _model,
+		const std::function<bool()>& _cancelled)
 	{
 		std::vector<CatalogEntry> entries;
 		visitROMs(_path, _model, [&entries](const CatalogEntry& _entry, ROMFile&&)
 		{
 			entries.push_back(_entry);
-		});
+		}, _cancelled);
+		if(_cancelled && _cancelled())
+			return {};
 		return entries;
 	}
 
@@ -173,8 +176,12 @@ namespace virusLib
 	}
 
 	void ROMLoader::visitROMs(const std::string& _path, const DeviceModel _model,
-		const std::function<void(const CatalogEntry&, ROMFile&&)>& _visitor)
+		const std::function<void(const CatalogEntry&, ROMFile&&)>& _visitor,
+		const std::function<bool()>& _cancelled)
 	{
+		const auto cancelled = [&] { return _cancelled && _cancelled(); };
+		if(cancelled())
+			return;
 		const auto abc = isABCFamily(_model);
 		auto files = abc
 			? findFiles(_path, ".bin", ROMFile::getRomSizeModelABC(), ROMFile::getRomSizeModelABC())
@@ -183,9 +190,13 @@ namespace virusLib
 		std::vector<std::string> presets;
 		if(abc)
 		{
+			if(cancelled())
+				return;
 			// Identify MIDI companions up front, retaining paths only. Binary ROMs come first.
 			for(const auto& path : findFiles(_path, ".mid", g_midiSizeMinABC, g_midiSizeMaxABC))
 			{
+				if(cancelled())
+					return;
 				const auto file = loadFile(path);
 				if(file.type == MidiPresets)
 					presets.push_back(path);
@@ -197,6 +208,8 @@ namespace virusLib
 		size_t presetIndex = 0;
 		for(const auto& path : files)
 		{
+			if(cancelled())
+				return;
 			auto file = loadFile(path);
 			if(!file.isValid() || file.type == MidiPresets)
 				continue;
@@ -208,6 +221,8 @@ namespace virusLib
 			if(file.type == MidiRom && presetIndex < presets.size())
 				entry.presetsFilename = presets[presetIndex];
 
+			if(cancelled())
+				return;
 			auto rom = makeROM(std::move(file), entry);
 			if(!rom.isValid())
 				continue;

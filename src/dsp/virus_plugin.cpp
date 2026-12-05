@@ -40,7 +40,6 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 #include <string>
 #include <atomic>
@@ -58,11 +57,13 @@
 #include "dsp56kEmu/jit.h"
 #endif
 #include "dsp56kBase/semaphore.h"
+#include "baseLib/filesystem.h"
 #include "synthLib/audioTypes.h"
 #include "synthLib/midiTypes.h"
 #include "mpc_midi_clock.h"
 #include "mpc_offline_midi.h"
 #include "program_selection.h"
+#include "boot_file_cache.h"
 
 /* Plugin API v2 (inline definitions to avoid path issues) */
 extern "C" {
@@ -619,10 +620,31 @@ static constexpr int VIRUS_MAX_USER_BANKS = VIRUS_MAX_BANKS;   /* the ROM's bank
 using user_preset_t = std::array<uint8_t, 256>;
 using user_bank_presets_t = std::vector<user_preset_t>;
 
-template <typename Data>
-using ImmutableCache = std::unordered_map<std::string, std::weak_ptr<const Data>>;
-static ImmutableCache<virusLib::ROMFile> g_rom_cache;
-static ImmutableCache<user_bank_presets_t> g_bank_cache;
+struct FileStamp {
+    dev_t device;
+    ino_t inode;
+    off_t size;
+    timespec modified, changed;
+
+    bool operator==(const FileStamp& rhs) const {
+        return device == rhs.device && inode == rhs.inode && size == rhs.size &&
+               modified.tv_sec == rhs.modified.tv_sec && modified.tv_nsec == rhs.modified.tv_nsec &&
+               changed.tv_sec == rhs.changed.tv_sec && changed.tv_nsec == rhs.changed.tv_nsec;
+    }
+};
+
+static std::optional<FileStamp> file_stamp(const std::string& path, bool directory = false) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0 || !(directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)))
+        return {};
+    return FileStamp{st.st_dev, st.st_ino, st.st_size, st.st_mtim, st.st_ctim};
+}
+
+using RomCatalog = std::vector<virusLib::ROMLoader::CatalogEntry>;
+using FileSet = std::vector<std::pair<std::string, FileStamp>>;
+static osirus::BootFileCache<RomCatalog, FileSet> g_rom_catalog;
+static osirus::BootFileCache<virusLib::ROMFile, FileSet> g_rom_cache;
+static osirus::BootFileCache<user_bank_presets_t, FileStamp> g_bank_cache;
 
 struct user_bank_info_t {
     char name[32];
@@ -1515,20 +1537,23 @@ static void child_update_preset_name(virus_shm_t *shm,
         snprintf((char*)shm->preset_name, sizeof(shm->preset_name), "---");
 }
 
-/* Called during boot only. Share freshly read data across instances when its content matches. */
-template <typename Data, typename Matches>
-static std::shared_ptr<const Data> share_immutable_data(ImmutableCache<Data> &entries,
-                                                       const std::string &path, Data data, Matches matches) {
-    const std::lock_guard<std::mutex> lock(g_resources_mutex);
-    for (auto it = entries.begin(); it != entries.end();) {
-        if (it->second.expired()) it = entries.erase(it);
-        else ++it;
+static std::optional<user_bank_presets_t> read_user_bank(const std::string& path) {
+    /* DUMP_SINGLE contains 256 preset bytes at offset 9 in a message of at least 267 bytes. */
+    constexpr uint8_t virus_header[] = {0xf0, 0x00, 0x20, 0x33, 0x01};
+    std::array<user_preset_t, VIRUS_MAX_PRESETS_PER_BANK> patches;
+    int count = 0;
+    if (!synthLib::MidiToSysex::visitSysexFile(path, 267, [&](const synthLib::SysexBuffer &msg) {
+        if (t_shm->child_shutdown) return false;
+        if (msg.size() < 267 || msg[6] != virusLib::DUMP_SINGLE ||
+            !std::equal(std::begin(virus_header), std::end(virus_header), msg.begin())) return true;
+        auto &patch = patches[count++];
+        std::copy_n(msg.data() + 9, patch.size(), patch.begin());
+        return count < VIRUS_MAX_PRESETS_PER_BANK;
+    })) {
+        vlog("[child] failed to read sysex from: %s", path.c_str());
+        return {};
     }
-    auto &cached = entries[path];
-    if (auto existing = cached.lock(); existing && matches(*existing, data)) return existing;
-    auto shared = std::make_shared<const Data>(std::move(data));
-    cached = shared;
-    return shared;
+    return user_bank_presets_t(patches.begin(), patches.begin() + count);
 }
 
 /* Load user preset banks from .mid or .syx SysEx dump files in banks/ directory. */
@@ -1571,33 +1596,18 @@ static void child_load_user_banks(const char *banks_dir) {
             break;
         }
 
-        /* DUMP_SINGLE contains 256 preset bytes at offset 9 in a message of at least 267 bytes. */
-        constexpr uint8_t virus_header[] = {0xf0, 0x00, 0x20, 0x33, 0x01};
-        std::array<user_preset_t, VIRUS_MAX_PRESETS_PER_BANK> patches;
-        int count = 0;
-        if (!synthLib::MidiToSysex::visitSysexFile(path, 267, [&](const synthLib::SysexBuffer &msg) {
-            if (t_shm->child_shutdown) return false;
-            if (msg.size() < 267 || msg[6] != virusLib::DUMP_SINGLE ||
-                !std::equal(std::begin(virus_header), std::end(virus_header), msg.begin())) return true;
-            auto &patch = patches[count++];
-            std::copy_n(msg.data() + 9, patch.size(), patch.begin());
-            return count < VIRUS_MAX_PRESETS_PER_BANK;
-        })) {
-            vlog("[child] failed to read sysex from: %s", path.c_str());
-            continue;
-        }
+        auto presets = g_bank_cache.load(path, [&] { return file_stamp(path); },
+                                         [&] { return read_user_bank(path); },
+                                         [] { return bool(t_shm->child_shutdown); });
         if (t_shm->child_shutdown) return;
-
-        if (count == 0) {
+        if (!presets) continue;
+        if (presets->empty()) {
             vlog("[child] no valid presets in: %s", path.c_str());
             continue;
         }
-
-        user_bank_presets_t presets(patches.begin(), patches.begin() + count);
-        t_user_bank_presets.push_back(share_immutable_data(g_bank_cache, path, std::move(presets), std::equal_to<>{}));
-
         auto *ub = &t_shm->user_banks[t_shm->user_bank_count];
-        ub->preset_count = count;
+        ub->preset_count = static_cast<int>(presets->size());
+        t_user_bank_presets.push_back(std::move(presets));
         const char *fname = path.c_str() + strlen(banks_dir);   /* "<file>" or "<folder>/<file>" */
         while (*fname == '/') fname++;
         size_t name_len = strlen(fname);
@@ -1631,12 +1641,54 @@ static void tune_emu_thread(void) {
     vlog("[emu] nice %d on tid %d rc=%d%s%s", nice_val, (int)tid, rc, rc ? " " : "", rc ? strerror(errno) : "");
 }
 
-static std::shared_ptr<const virusLib::ROMFile> child_load_rom(virus_shm_t *shm) {
+static std::optional<FileSet> rom_catalog_stamp(const std::string& directory, const std::atomic<bool>& shutdown) {
+    if (shutdown) return {};
+    const auto root = file_stamp(directory, true);
+    if (!root) return {};
+    std::vector<std::string> files;
+    baseLib::filesystem::getDirectoryEntries(files, directory);
+    std::sort(files.begin(), files.end());
+    FileSet stamps{{directory, *root}};
+    for (const auto& file : files) {
+        if (shutdown) return {};
+        if (!baseLib::filesystem::hasExtension(file, ".bin") &&
+            !baseLib::filesystem::hasExtension(file, ".mid")) continue;
+        if (auto stamp = file_stamp(file))
+            stamps.emplace_back(file, *stamp);
+    }
+    return stamps;
+}
+
+static std::optional<FileSet> rom_stamp(const virusLib::ROMLoader::CatalogEntry& entry) {
+    const auto main = file_stamp(entry.filename);
+    if (!main) return {};
+    FileSet stamps{{entry.filename, *main}};
+    if (!entry.presetsFilename.empty()) {
+        const auto presets = file_stamp(entry.presetsFilename);
+        if (!presets) return {};
+        stamps.emplace_back(entry.presetsFilename, *presets);
+    }
+    return stamps;
+}
+
+static std::shared_ptr<const virusLib::ROMFile> child_load_rom(
+    virus_shm_t *shm, std::shared_ptr<const RomCatalog>& catalog) {
     snprintf((char*)shm->loading_status, sizeof(shm->loading_status), "Loading ROM...");
     char roms_dir[512];
     snprintf(roms_dir, sizeof(roms_dir), "%s/roms", shm->module_dir);
-    auto roms = virusLib::ROMLoader::catalog(roms_dir);
-    if (roms.empty()) {
+    const auto cancelled = [&] { return shm->child_shutdown.load(); };
+    catalog = g_rom_catalog.load(roms_dir, [&] { return rom_catalog_stamp(roms_dir, shm->child_shutdown); },
+        [&]() -> std::optional<RomCatalog> {
+            auto roms = virusLib::ROMLoader::catalog(roms_dir, virusLib::DeviceModel::ABC, cancelled);
+            if (cancelled()) return {};
+            /* Sort ROMs by model (A=0, B=1, C=2, ...) so enum goes A → B → C. */
+            std::sort(roms.begin(), roms.end(), [](const auto &a, const auto &b) {
+                return static_cast<int>(a.model) < static_cast<int>(b.model);
+            });
+            return roms;
+        }, cancelled);
+    if (cancelled()) return nullptr;
+    if (!catalog || catalog->empty()) {
         int nfiles = -1;
         if (DIR *d = opendir(roms_dir)) {
             nfiles = 0;
@@ -1657,12 +1709,8 @@ static std::shared_ptr<const virusLib::ROMFile> child_load_rom(virus_shm_t *shm)
         return nullptr;
     }
 
-    /* Sort ROMs by model (A=0, B=1, C=2, ...) so enum goes A → B → C */
-    std::sort(roms.begin(), roms.end(), [](const auto &a, const auto &b) {
-        return static_cast<int>(a.model) < static_cast<int>(b.model);
-    });
-
     /* Enumerate all ROMs for the UI */
+    const auto& roms = *catalog;
     shm->rom_count = (int)roms.size();
     if (shm->rom_count > 8) shm->rom_count = 8;
     for (int i = 0; i < shm->rom_count; i++) {
@@ -1675,17 +1723,20 @@ static std::shared_ptr<const virusLib::ROMFile> child_load_rom(virus_shm_t *shm)
     int idx = shm->rom_index;
     if (idx < 0 || idx >= shm->rom_count) idx = 0;
     shm->rom_active = idx;
-    auto selected = virusLib::ROMLoader::loadROM(roms[idx]);
-    if (!selected.isValid()) {
+    const auto& entry = roms[idx];
+    auto rom = g_rom_cache.load(entry.filename, [&] { return rom_stamp(entry); },
+        [&]() -> std::optional<virusLib::ROMFile> {
+            auto selected = virusLib::ROMLoader::loadROM(entry);
+            if (!selected.isValid()) return {};
+            return selected;
+        }, cancelled);
+    if (cancelled()) return nullptr;
+    if (!rom) {
         snprintf((char*)shm->load_error, sizeof(shm->load_error), "Selected Virus ROM could not be reopened.");
         shm->initialized = 1; shm->loading_complete = 1;
         vlog("[child] could not reopen ROM %s", roms[idx].filename.c_str());
         return nullptr;
     }
-    auto rom = share_immutable_data(g_rom_cache, roms[idx].filename, std::move(selected),
-        [](const virusLib::ROMFile &a, const virusLib::ROMFile &b) {
-            return a.getModel() == b.getModel() && a.getRomFileData() == b.getRomFileData();
-        });
     vlog("[child] ROM loaded: %s model=%s (index %d/%d)",
          rom->getFilename().c_str(), rom->getModelName().c_str(), idx, shm->rom_count);
     return rom;
@@ -1699,7 +1750,8 @@ static void child_main_impl(virus_shm_t *shm) {
     vlog("[child] started");
 
     /* 1. Load ROM */
-    const auto selected_rom = child_load_rom(shm);
+    std::shared_ptr<const RomCatalog> catalog;
+    const auto selected_rom = child_load_rom(shm, catalog);
     if (!selected_rom || shm->child_shutdown) return;
     auto *rom = selected_rom.get();
 
@@ -2318,8 +2370,9 @@ static void v2_destroy_instance(void *instance) {
     vlog("destroyed");
     const std::lock_guard<std::mutex> lock(g_resources_mutex);
     if (--g_active_instances == 0) {
-        decltype(g_rom_cache){}.swap(g_rom_cache);
-        decltype(g_bank_cache){}.swap(g_bank_cache);
+        g_rom_catalog.clear();
+        g_rom_cache.clear();
+        g_bank_cache.clear();
         if (g_vlog) {
             fclose(g_vlog);
             g_vlog = nullptr;

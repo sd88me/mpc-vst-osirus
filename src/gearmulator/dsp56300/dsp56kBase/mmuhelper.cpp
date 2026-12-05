@@ -128,7 +128,7 @@ namespace dsp56k
 		m_basePtrSize = 0;
 	}
 
-	bool MmuHelper::createBackingStore(const size_t _byteSize)
+	bool MmuHelper::createBackingStore(const size_t _byteSize, const char*)
 	{
 		m_hBackingStore = CreateFileMapping(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(_byteSize), nullptr);
 		if (m_hBackingStore == InvalidHandle)
@@ -235,7 +235,7 @@ namespace dsp56k
 		m_basePtrSize = 0;
 	}
 
-	bool MmuHelper::createBackingStore(const size_t _byteSize)
+	bool MmuHelper::createBackingStore(const size_t _byteSize, const char* _prefix)
 	{
 		static std::atomic<uint32_t> g_uid{0};
 
@@ -243,7 +243,7 @@ namespace dsp56k
 		// that have an instance at the same address (always the case without ASLR, i.e. under a debugger).
 		// Hex and a short prefix: macOS limits the name to 31 characters (PSHMNAMLEN), longer ones fail with ENAMETOOLONG
 		std::stringstream name;
-		name << "dsp_" << std::hex << getpid() << '_' << reinterpret_cast<uint64_t>(this) << '_' << g_uid++;
+		name << _prefix << std::hex << getpid() << '_' << reinterpret_cast<uint64_t>(this) << '_' << g_uid++;
 		const std::string na(name.str());
 
 		int fd = shm_open(na.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);

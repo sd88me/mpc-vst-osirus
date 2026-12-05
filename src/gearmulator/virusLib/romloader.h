@@ -35,7 +35,8 @@ namespace virusLib
 			DeviceModel model;
 		};
 
-		static std::vector<CatalogEntry> catalog(const std::string& _path, DeviceModel _model = DeviceModel::ABC);
+		static std::vector<CatalogEntry> catalog(const std::string& _path, DeviceModel _model = DeviceModel::ABC,
+			const std::function<bool()>& _cancelled = {});
 		static ROMFile loadROM(const CatalogEntry& _entry);
 
 		static std::vector<ROMFile> findROMs(DeviceModel _model = DeviceModel::ABC);
@@ -52,6 +53,7 @@ namespace virusLib
 
 		static ROMFile makeROM(FileData&& _file, const CatalogEntry& _entry);
 		static void visitROMs(const std::string& _path, DeviceModel _model,
-			const std::function<void(const CatalogEntry&, ROMFile&&)>& _visitor);
+			const std::function<void(const CatalogEntry&, ROMFile&&)>& _visitor,
+			const std::function<bool()>& _cancelled = {});
 	};
 }

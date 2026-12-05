@@ -16,7 +16,7 @@ namespace dsp56k
 		bool isValid() const { return false; }
 
 		uint8_t* reserveAddressRange(size_t _byteSize) { return nullptr; }
-		bool createBackingStore(size_t _byteSize) { return false; }
+		bool createBackingStore(size_t _byteSize, const char* _prefix = "dsp_") { return false; }
 		void* mapRegion(size_t _backingByteOffset, size_t _byteSize, void* _targetAddr, bool _scratch = false) { return nullptr; }
 		bool unmapRegion(void* _addr) { return false; }
 		void releaseAll() {}
@@ -45,7 +45,7 @@ namespace dsp56k
 		uint8_t* reserveAddressRange(size_t _byteSize);
 
 		// Create a backing store (page file / shared memory) of the given size
-		bool createBackingStore(size_t _byteSize);
+		bool createBackingStore(size_t _byteSize, const char* _prefix = "dsp_");
 
 		// Map a portion of the backing store at a specific virtual address
 		// _backingByteOffset: offset into the backing store
