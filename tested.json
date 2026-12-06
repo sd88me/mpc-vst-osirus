@@ -29,5 +29,19 @@
     "firmware": "MPC OS 3.10.1",
     "date": "2026-11-18",
     "note": "Upgraded from 0.2.10 by the OpenMPC Plugin Manager (local zip): favourites, ROMs and banks kept byte-identical. README backup and restore over SSH tried. Not tried after the upgrade: playing every page, project save and reload."
+  },
+  {
+    "version": "1.1.0",
+    "device": "MPC One Gen 2",
+    "firmware": "3.10.1.12",
+    "date": "2026-12-05",
+    "note": "Release candidate, shared queue tickets 81 and 94. Exact SDK module SHA-256 5584dfb5558f80f8009dca2d59b486d213551d85cf7819399fa04c8e855bdd20, Virus C. Temporary SDK update and rollback preserved the installed ROM and bank files. The 11-bar Arranger bounce replayed in stereo after reopening with the source muted. Physical pad and Q-Link input, recorded cutoff automation replay and cold-start application RAM comparison passed. A five-minute four-instance harness run had zero render deadline misses and seven output underruns on instance 4. See docs/tests/2026-12-05-release-1.1.0-follow-up.md for the measurements."
+  },
+  {
+    "version": "1.1.1",
+    "device": "MPC One Gen 2",
+    "firmware": "3.10.1.12",
+    "date": "2026-12-06",
+    "note": "Shared queue tickets 97 and 98. Virus C. Five minutes at four instances in the native ARM64 harness, with zero underruns and zero render deadline misses over 103,359 blocks. In the MPC application, four tracks played in stereo, the Arranger bounce played after reopening with the source muted, and the edited cutoff was restored. The previous installation and its data were verified after rollback. See docs/tests/2026-12-06-release-1.1.1.md."
   }
 ]

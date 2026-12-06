@@ -5,7 +5,9 @@
 #include "jitblockruntimedata.h"
 #include "jitblock.h"
 #include "jitemitter.h"
+#include "jitoptimizer.h"
 #include "jitprofilingsupport.h"
+#include "dsp56kBase/profiler.h"
 #include "asmjit/core/jitruntime.h"
 #include "jitblockemitter.h"
 
@@ -20,44 +22,77 @@ namespace dsp56k
 		m_logger.reset(new AsmJitLogger());
 		m_errorHandler.reset(new AsmJitErrorHandler());
 
+		// Only the generated function table needs a flat base address.
+		const auto& mem = _jit.dsp().memory();
+		const auto pSize = mem.sizeP();
+
+#ifdef OSIRUS_JIT_DISPATCH_BLOCK_ENTRIES
+		constexpr size_t blockEntries = OSIRUS_JIT_DISPATCH_BLOCK_ENTRIES;
+#else
+		constexpr size_t blockEntries = 16384;
+#endif
+		m_jitFuncs.init(pSize, &funcCreate, blockEntries, "dspj");
+		m_jitFuncs.setResizedCallback([this]() { onFuncsResized(); });
+
 		if(_usedFuncSize)
 			ensureFuncSize(_usedFuncSize);
-
-//		const auto& mem = _jit.dsp().memory();
-//		const auto pSize = mem.sizeP();
-
-//		m_jitFuncs.resize(pSize, &funcCreate);
-//		m_jitCache.resize(pSize);
 	}
 
 	JitBlockChain::~JitBlockChain()
 	{
-		for (auto& e : m_jitCache)
+		// Only allocated metadata pages can own compiled blocks.
+		m_jitCache.forEachPrivate([this](const size_t _i)
 		{
-			if(e.block)
-				destroy(e.block);
+			if (auto* block = getBlock(static_cast<TWord>(_i)))
+				destroy(block);
 
-			if(e.singleOpCache)
-			{
-				for (const auto& it : *e.singleOpCache)
-					release(it.second);
+			releaseSingleOpCache(static_cast<TWord>(_i));
+		});
+	}
 
-				e.singleOpCache->clear();
-			}
+	void JitBlockChain::releaseSingleOpCache(const TWord _pc)
+	{
+		auto* entry = m_jitCache.find(_pc);
+		if (!entry || !entry->singleOpCache)
+			return;
+
+		for (const auto& it : *entry->singleOpCache)
+			release(it.second);
+
+		delete entry->singleOpCache;
+		entry->singleOpCache = nullptr;
+	}
+
+	void JitBlockChain::forgetLoopEnd(const TWord _loopEnd)
+	{
+		const TWord la = _loopEnd - 1;
+
+		if(auto* block = getBlock(la))
+		{
+			// compiled with this loop end already, it ends there with the loop end code, see JitBlock::getInfo
+			const auto& info = block->getInfo();
+			const auto hasLoopEnd = block->getPCFirst() + block->getPMemSize() == _loopEnd &&
+				(info.terminationReason == JitBlockInfo::TerminationReason::LoopEnd || info.hasFlag(JitBlockInfo::Flags::BranchAtLoopEnd));
+
+			// code that is being generated links to it already, it goes when that is done, see create()
+			if(!hasLoopEnd && isBeingGeneratedRecursive(block))
+				m_loopEndsToForget.push_back(_loopEnd);
+			else if(!hasLoopEnd)
+				destroy(block);
 		}
 
-		m_jitCache.clear();
+		// A destroyed single instruction block is kept for reuse by its opcode and would come back without the loop end. A two
+		// word instruction starts a word earlier.
+		releaseSingleOpCache(la);
+		releaseSingleOpCache(la - 1);
 	}
 
 	bool JitBlockChain::canBeDefaultExecuted(TWord _pc) const
 	{
-		if(_pc >= m_jitCache.size())
+		const auto* block = getBlock(_pc);
+		if (!block)
 			return false;
-
-		const auto& e = m_jitCache[_pc];
-		if (!e.block)
-			return false;
-		return m_jitFuncs[_pc] == e.block->getFunc() || m_jitFuncs[_pc] == &funcRun;
+		return m_jitFuncs[_pc] == block->getFunc() || m_jitFuncs[_pc] == &funcRun;
 	}
 
 	void JitBlockChain::occupyArea(JitBlockRuntimeData* _block)
@@ -65,14 +100,15 @@ namespace dsp56k
 		const auto first = _block->getPCFirst();
 		const auto last = first + _block->getPMemSize();
 
-		ensureSize(last - 1);
+		m_jitFuncs.ensureBlocksForRange(first, last - 1);
 
 		for (auto i = first; i < last; ++i)
 		{
-			assert(m_jitCache[i].block == nullptr || m_jitCache[i].block == _block);
-			m_jitCache[i].block = _block;
+			auto& entry = m_jitCache.getOrCreate(i);
+			assert(entry.block == nullptr || entry.block == _block);
+			entry.block = _block;
 			if (i == first)
-				m_jitFuncs[i] = Jit::updateRunFunc(m_jitCache[i]);
+				m_jitFuncs[i] = Jit::updateRunFunc(entry);
 			else
 				m_jitFuncs[i] = &funcRecreate;
 		}
@@ -85,11 +121,9 @@ namespace dsp56k
 		const auto first = _block->getPCFirst();
 		const auto last = first + _block->getPMemSize();
 
-		ensureSize(last - 1);
-
 		for(auto i=first; i<last; ++i)
 		{
-			m_jitCache[i].block = nullptr;
+			m_jitCache.getOrCreate(i).block = nullptr;
 			m_jitFuncs[i] = &funcCreate;
 		}
 
@@ -101,9 +135,14 @@ namespace dsp56k
 	{
 //		LOG("Create @ " << HEX(_pc));// << std::endl << cacheEntry.block->getDisasm());
 
-		ensureCacheSize(_pc+1);
+		if(!makeRoomForFirstInstruction(_pc))
+		{
+			// only a block that is being generated can be in the way, and no code runs while blocks are being generated
+			assert(!_execute);
+			return;
+		}
 
-		auto& cacheEntry = m_jitCache[_pc];
+		auto& cacheEntry = m_jitCache.getOrCreate(_pc);
 
 		if(cacheEntry.singleOpCache)
 		{
@@ -128,7 +167,7 @@ namespace dsp56k
 
 			if(cacheEntry.isValid(it))
 			{
-				if(cacheEntryLen == 1 || m_jitCache[_pc+1].block == nullptr)
+				if (cacheEntryLen == 1 || !getBlock(_pc + 1))
 				{
 //					LOG("Returning single-op " << HEX(opA) << " at PC " << HEX(_pc));
 					assert(cacheEntry.block == nullptr);
@@ -146,8 +185,44 @@ namespace dsp56k
 		}
 
 		emit(_pc);
+
+		if(m_generatingBlocks.empty() && !m_loopEndsToForget.empty())
+		{
+			std::vector<TWord> loopEnds;
+			loopEnds.swap(m_loopEndsToForget);
+			for (const auto loopEnd : loopEnds)
+				forgetLoopEnd(loopEnd);
+		}
+
 		if(_execute)
 			exec(_pc);
+	}
+
+	bool JitBlockChain::makeRoomForFirstInstruction(const TWord _pc)
+	{
+		/*	A block takes its first instruction whole, see JitBlock::getInfo, so a block that starts on a later word of it
+			has to go - unless it, or a block that jumps to it, is being generated. Then no block can start at _pc for now.
+		*/
+		const auto pcEnd = _pc + JitBlock::getInstructionLength(m_jit.dsp(), _pc);
+
+		for(auto pc = _pc + 1; pc < pcEnd; ++pc)
+		{
+			const auto block = getBlock(pc);
+
+			if(!block)
+				continue;
+
+			if(isBeingGeneratedRecursive(block))
+				return false;
+
+			destroy(block);
+		}
+		return true;
+	}
+
+	void JitBlockChain::exec(const TWord _pc, const TJitFunc& _f) const
+	{
+		m_jit.getTrampoline().execOne(&m_jit.dsp().regs(), _pc, _f);
 	}
 
 	void JitBlockChain::notifyPMemWrite(const TWord _addr, const bool _isCurrentChain)
@@ -157,33 +232,27 @@ namespace dsp56k
 			ensureFuncSize(_addr);
 	}
 
-	DspRegs& JitBlockChain::getDspRegs() const
-	{
-		return m_jit.dsp().regs();
-	}
-
 	void JitBlockChain::destroyParents(JitBlockRuntimeData* _block)
 	{
 		for (const auto parent : _block->getParents())
 		{
-			if(parent >= m_jitCache.size())
+			const auto* entry = m_jitCache.find(parent);
+			if (!entry)
 				continue;
 
-			const auto& e = m_jitCache[parent];
-
-			if (e.block)
-				destroy(e.block);
+			if (entry->block)
+				destroy(entry->block);
 
 			// single op cached entries that are calling the child block need to go, too. They have been created at a time when _block was not a volatile P block yet
-			if(e.singleOpCache)
+			if (entry->singleOpCache)
 			{
-				for(auto it = e.singleOpCache->begin(); it != e.singleOpCache->end();)
+				for (auto it = entry->singleOpCache->begin(); it != entry->singleOpCache->end();)
 				{
 					auto* b = it->second;
 					if (b->getChild() == _block->getPCFirst() || b->getNonBranchChild() == _block->getPCFirst())
 					{
 						release(b);
-						e.singleOpCache->erase(it++);
+						entry->singleOpCache->erase(it++);
 					}
 					else
 					{
@@ -205,7 +274,7 @@ namespace dsp56k
 		{
 			// if a single-word-op, cache it
 			const auto first = _block->getPCFirst();
-			auto& cacheEntry = m_jitCache[first];
+			auto& cacheEntry = m_jitCache.getOrCreate(first);
 			const auto op = _block->getSingleOpCacheKey();
 
 			if(!cacheEntry.containsSingleOp(op))
@@ -224,20 +293,13 @@ namespace dsp56k
 
 	void JitBlockChain::destroy(const TWord _pc)
 	{
-		if(_pc >= m_jitCache.size())
-			return;
-
-		const auto block = m_jitCache[_pc].block;
-		if (block)
+		if (auto* block = getBlock(_pc))
 			destroy(block);
 	}
 
 	void JitBlockChain::destroyToRecreate(const TWord _pc)
 	{
-		if(_pc >= m_jitCache.size())
-			return;
-
-		const auto block = m_jitCache[_pc].block;
+		auto* block = getBlock(_pc);
 
 		if (block && block->getPCFirst() != _pc)
 			destroy(block);
@@ -252,7 +314,7 @@ namespace dsp56k
 #endif
 		assert(m_codeSize >= _block->codeSize());
 		m_codeSize -= _block->codeSize();
-		m_jit.getRuntime()->release(_block->getFunc());
+		m_jit.getTrampoline().releaseCode(_block->getFunc());
 
 		m_jit.releaseBlockRuntimeData(_block);
 
@@ -278,15 +340,10 @@ namespace dsp56k
 		if (m_jit.isVolatileP(_pc))
 			return nullptr;
 
-		if(!_allowCreate && _pc >= m_jitCache.size())
-			return nullptr;
-
-		ensureSize(_pc);
-
 		{
-			const auto& e = m_jitCache[_pc];
+			auto* block = getBlock(_pc);
 
-			if (e.block && e.block->getPCFirst() == _pc)
+			if (block && block->getPCFirst() == _pc)
 			{
 				// block is still being generated (circular reference)
 				if (m_jitFuncs[_pc] == nullptr)
@@ -295,20 +352,22 @@ namespace dsp56k
 				if (!canBeDefaultExecuted(_pc))
 					return nullptr;
 
-				return e.block;
+				return block;
 			}
 
 			if (!_allowCreate)
 				return nullptr;
 
+			ensureFuncSize(_pc);
+
 			// If we jump into the middle of an existing block, this block needs to be regenerated.
 			// However, we can only destroy blocks that are not part of the recursive generation that is running at the moment
-			if (isBeingGeneratedRecursive(e.block))
+			if (isBeingGeneratedRecursive(block))
 				return nullptr;
 
 			// regenerate otherwise
-			if (e.block)
-				destroy(e.block);
+			if (block)
+				destroy(block);
 		}
 
 		create(_pc, false);
@@ -318,17 +377,35 @@ namespace dsp56k
 
 		// if the block covers any volatile P, do not return it as a child block. If this block is recreated because
 		// it is overwritten, it will cause recreations of all parent blocks, we don't want that
-		const auto& e = m_jitCache[_pc];
-		for(TWord i=_pc; i<_pc + e.block->getPMemSize(); ++i)
+		auto* block = getBlock(_pc);
+		for (TWord i = _pc; i < _pc + block->getPMemSize(); ++i)
 		{
 			if(m_jit.isVolatileP(i))
 				return nullptr;
 		}
-		return e.block;
+		return block;
 	}
 
 	JitBlockRuntimeData* JitBlockChain::emit(TWord _pc)
 	{
+		/*	Without dynamicFastInterrupts, every block below Vba_End is compiled as a fast interrupt: two words at most and
+			no PC update, the interrupted program's PC is restored by the caller. Blocks are compiled on first execution and
+			an interrupt sets the processing mode before its vector runs, so a vector block compiled in any other mode is
+			ordinary code in the vector region, reached by a jump or call. It would never advance the PC and the DSP spins
+			on it without any other symptom, so say so.
+		*/
+#ifndef NDEBUG
+		if(_pc < Vba_End && !m_jit.getConfig().dynamicFastInterrupts && m_jit.dsp().getProcessingMode() != DSP::FastInterrupt)
+		{
+			LOG("Ordinary code runs in the interrupt vector region at " << HEX(_pc) << " but JitConfig::dynamicFastInterrupts is "
+				"disabled. The JIT compiles it as fast interrupt code that does not advance the PC and the DSP will hang there. "
+				"Enable dynamicFastInterrupts for this device.");
+			assert(false && "ordinary code in the vector region with dynamicFastInterrupts disabled");
+		}
+#endif
+
+		const ProfilerScope profilerScope("JitBlockChain::emit");
+
 		auto* emitter = m_jit.acquireEmitter(_pc);
 
 //		m_logger->addFlags(asmjit::FormatFlags::kHexImms | /*asmjit::FormatFlags::kHexOffsets |*/ asmjit::FormatFlags::kMachineCode);
@@ -360,6 +437,12 @@ namespace dsp56k
 		}
 
 		m_generatingBlocks.erase(_pc);
+
+		if(m_jit.getConfig().enableOptimizer)
+		{
+			JitOptimizer optimizer(emitter->emitter);
+			optimizer.optimize();
+		}
 
 		emitter->emitter.finalize();
 
@@ -406,11 +489,7 @@ namespace dsp56k
 
 		for (const auto parent : _block->getParents())
 		{
-			if(parent >= m_jitCache.size())
-				continue;
-
-			const auto& e = m_jitCache[parent];
-			if (isBeingGeneratedRecursive(e.block))
+			if (isBeingGeneratedRecursive(getBlock(parent)))
 				return true;
 		}
 		return false;
@@ -429,65 +508,13 @@ namespace dsp56k
 		return false;
 	}
 
-	bool ensureSizeCbk(const size_t _address, const std::function<void(size_t)>& _funcResize)
-	{
-		// use increments of size 0x10000
-		constexpr size_t blockSizeShift = 16;
-		constexpr size_t blockSize = 1 << blockSizeShift;
-
-		const auto neededBlocks = (_address + blockSize) >> blockSizeShift;
-		const auto neededSize = neededBlocks << blockSizeShift;
-//		assert(_address < neededSize);
-
-		_funcResize(neededSize);
-
-		return true;
-	}
-	
-	bool JitBlockChain::ensureSize(const size_t _address)
-	{
-		if(_address < m_jitCache.size() && _address < m_jitFuncs.size())
-			return false;
-
-		return ensureSizeCbk(_address, [this](const size_t _size)
-		{
-			if(m_jitCache.size() < _size)
-			{
-				m_jitCache.resize(_size);
-			}
-			if(m_jitFuncs.size() < _size)
-			{
-				m_jitFuncs.resize(_size, &funcCreate);
-				onFuncsResized();
-			}
-		});
-	}
-
 	void JitBlockChain::onFuncsResized() const
 	{
 		m_jit.onFuncsResized(*this);
 	}
 
-	bool JitBlockChain::ensureCacheSize(const size_t _address)
-	{
-		if(_address < m_jitCache.size())
-			return false;
-
-		return ensureSizeCbk(_address, [this](const size_t _size)
-		{
-			m_jitCache.resize(_size);
-		});
-	}
-
 	bool JitBlockChain::ensureFuncSize(const size_t _address)
 	{
-		if(_address < m_jitFuncs.size())
-			return false;
-
-		return ensureSizeCbk(_address, [this](const size_t _size)
-		{
-			m_jitFuncs.resize(_size, &funcCreate);
-			onFuncsResized();
-		});
+		return m_jitFuncs.ensureBlockForIndex(_address);
 	}
 }

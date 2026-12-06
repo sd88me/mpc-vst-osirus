@@ -415,14 +415,19 @@ static const PSpec g_pspecs[] = {
     {"kb_shift", "Key Shift", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
     {"kb_cancel", "Key Cancel", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
     {"kb_save", "Key Save", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
+    {"arm_bounce", "Arm Bounce", 0.0f, 1.0f, 0.0f, 4608, nullptr, 0, -1, 0.0f},
+    {"reload_patch", "RELOAD", 0.0f, 1.0f, 0.0f, 513, nullptr, 0, -1, 0.0f},
+    {"pad_fav_bank", "Pad Favourites", 0.0f, 4.0f, 0.0f, 4608, nullptr, 0, -1, 0.0f},
 };
-static const int kNumParams = 350;
+static const int kNumParams = 353;
+static const int kPadFavBank = 352;
 static const int kNumReleasedKeys = 257;   // 0 .. this - 1 are engine keys
 static const int kUiParam = 257;            // ui_open: 0 closed, k + 1 = pick-list of g_popups[k]
 static const int kNumPopups = 43;
 static const int kFirstNewEngine = 300, kNumNewEngine = 5;   // engine keys appended since 0.2.11
 static const int kFavourite = 254, kFavSave = 255, kFavDelete = 256, kFavSlots = 64;
 static const int kRandom = 305;
+static const int kArmBounce = 350;
 static const int kRomBc = 250;             // B/C ROM: engine-owned (the loaded ROM)
 static const int kFavName = 306, kKbOpen = 307, kKbFirst = 308, kKbCount = 42;
 static const char kKbChars[] = "1234567890QWERTYUIOPASDFGHJKLZXCVBNM-";   // the character keys from kKbFirst, then space, delete, shift, cancel, save
