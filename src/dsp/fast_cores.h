@@ -1,98 +1,143 @@
-/* fast_cores.h: put an engine's heavy threads on the fast cores of a big.LITTLE CPU, safely beside MPC's audio threads.
- *
- * MPC Live III (Gen2): cores 0-3 are Cortex-A55 at 1.8 GHz, cores 4-7 Cortex-A76 at 2.4 GHz. The A76 does ~3x the work per
- * thread (measured 2026-11-03: Osirus 91% -> 31% of a core, Xenia 190 -> 62, JV-880 56 -> 22, Machinemodule 76 -> 27, MS2KR
- * dropouts gone). MPC pins its SCHED_RR audio threads (rt priority 20) to cores 4-7, "Audio Processing" on 7, MIDI/FileIO
- * on 3. Left alone, Linux spreads a plugin's threads over all cores, slow ones included; "least busy core" pickers choose
- * the slow ones (MPC keeps the fast ones busy). docs/EMULATOR_PORTS.md has the measurements and the rest.
- *
- *   fastcores::pin_this_thread()   this thread (and every thread it creates afterwards) -> the fast cores minus the last;
- *                                  returns false and changes nothing on a CPU whose cores are all the same speed (Force, MPC Gen1)
- *   fastcores::rt_priority(p)      a SCHED_FIFO priority that stays BELOW MPC's audio threads when on the fast cores (cap 15);
- *                                  p unchanged on same-speed CPUs, where the port's tuned value stays as it was
- *   fastcores::usable()            the core list itself (e.g. to spread several worker threads one per core)
- *   fastcores::pin_named(name, i)  every thread of this process called <name> -> fast core i (modulo the count); for threads a
- *                                  library starts itself (gearmulator's "DSP", "MC68331"). Threads that hand work to each other
- *                                  all the time (a CPU and its DSP) run best on a core each: sharing one mask, they often shared
- *                                  a core (MS2KR in MPC 2026-11-03: 113 dropouts -> 8-14 once on separate cores).
- *   fastcores::pin_this_to(i)      this thread -> fast core i
- * Header-only C++; C ports: copy the three functions. Call from the thread itself, before it starts its own workers. */
 #pragma once
-#include <sched.h>
-#include <dirent.h>
+
+#include <algorithm>
+#include <array>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include <mutex>
+#include <pthread.h>
+#include <sched.h>
 #include <vector>
 
 namespace fastcores {
 
-// The fastest cores by cpuinfo_max_freq, without the highest-numbered one when three or more (MPC's "Audio Processing"
-// lives there). Empty when every core has the same top speed, or the information is missing.
-inline std::vector<int> usable()
+// On a heterogeneous MPC, leave the last fast core to MPC's audio thread.
+// Respect the affinity inherited from the host. On a homogeneous CPU, let Linux schedule the threads.
+inline std::vector<int> usable(int& spare, bool allowSpareDsp, std::vector<int>& efficiency)
 {
-    long f[64]; int n = 0; long best = 0;
-    for (; n < 64; ++n) {
-        char p[96]; std::snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", n);
-        std::FILE* fp = std::fopen(p, "r");
-        if (!fp) break;
-        if (std::fscanf(fp, "%ld", &f[n]) != 1) f[n] = 0;
-        std::fclose(fp);
-        if (f[n] > best) best = f[n];
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return {};
+
+    std::vector<int> fast;
+    long best = 0;
+    bool mixed = false;
+    for (int core = 0; core < CPU_SETSIZE; ++core) {
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", core);
+        std::FILE* file = std::fopen(path, "r");
+        if (!file) break;
+        long freq = 0;
+        const bool valid = std::fscanf(file, "%ld", &freq) == 1 && freq > 0;
+        std::fclose(file);
+        if (!valid) return {};
+        if (best && freq != best) mixed = true;
+        if (freq > best) {
+            best = freq;
+            for (int previous : fast)
+                if (CPU_ISSET(previous, &allowed)) efficiency.push_back(previous);
+            fast.clear();
+        }
+        if (freq == best) fast.push_back(core);
+        else if (CPU_ISSET(core, &allowed)) efficiency.push_back(core);
     }
-    std::vector<int> fast; bool mixed = false;
-    for (int i = 0; i < n; ++i) { if (f[i] == best) fast.push_back(i); else mixed = true; }
     if (!mixed) return {};
-    if (fast.size() >= 3) fast.pop_back();
+    if (fast.size() >= 3) {
+        if (allowSpareDsp && CPU_ISSET(fast.back(), &allowed)) spare = fast.back();
+        fast.pop_back();
+    }
+    for (auto it = fast.begin(); it != fast.end();) {
+        if (CPU_ISSET(*it, &allowed)) ++it;
+        else it = fast.erase(it);
+    }
     return fast;
 }
 
-inline bool pin_this_thread()
+inline bool pin(pthread_t thread, int core)
 {
-    const auto fast = usable();
-    if (fast.empty()) return false;
-    cpu_set_t set; CPU_ZERO(&set);
-    for (int c : fast) CPU_SET(c, &set);
-    return sched_setaffinity(0, sizeof set, &set) == 0;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(core, &set);
+    return pthread_setaffinity_np(thread, sizeof set, &set) == 0;
 }
 
-inline bool pin_tid(int tid, int core)
-{
-    cpu_set_t set; CPU_ZERO(&set); CPU_SET(core, &set);
-    return sched_setaffinity(tid, sizeof set, &set) == 0;
-}
-
-inline bool pin_this_to(int i)
-{
-    const auto fast = usable();
-    return !fast.empty() && pin_tid(0, fast[static_cast<size_t>(i) % fast.size()]);
-}
-
-// Returns how many threads it moved; 0 on same-speed CPUs.
-inline int pin_named(const char* name, int i)
-{
-    const auto fast = usable();
-    if (fast.empty()) return 0;
-    const int core = fast[static_cast<size_t>(i) % fast.size()];
-    int n = 0;
-    if (DIR* d = opendir("/proc/self/task")) {
-        while (dirent* e = readdir(d)) {
-            if (e->d_name[0] == '.') continue;
-            char p[64], comm[32] = {};
-            std::snprintf(p, sizeof p, "/proc/self/task/%s/comm", e->d_name);
-            if (std::FILE* f = std::fopen(p, "r")) {
-                if (std::fgets(comm, sizeof comm, f)) comm[std::strcspn(comm, "\n")] = 0;
-                std::fclose(f);
-            }
-            if (std::strcmp(comm, name) == 0 && pin_tid(std::atoi(e->d_name), core)) ++n;
-        }
-        closedir(d);
+class Placement {
+public:
+    explicit Placement(bool allowSpareDsp) : cores(usable(spare, allowSpareDsp, efficiency))
+    {
+        if (cores.empty()) return;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int core : cores) CPU_SET(core, &set);
+        if (sched_setaffinity(0, sizeof set, &set) != 0) cores.clear();
     }
-    return n;
-}
 
-// MPC's audio threads are SCHED_RR priority 20 on the fast cores: a plugin thread there must stay below, or it preempts
-// MPC's own audio engine. 15 keeps it above every normal thread and MPC's MIDI threads (10).
-inline int rt_priority(int wanted) { return usable().empty() ? wanted : (wanted > 15 ? 15 : wanted); }
+    Placement(const Placement&) = delete;
+    Placement& operator=(const Placement&) = delete;
+
+    ~Placement()
+    {
+        if (dspCore == -1) return;
+        const std::lock_guard<std::mutex> lock(mutex);
+        --users[dspCore];
+        active.erase(std::find(active.begin(), active.end(), this));
+        placeEmulators();
+    }
+
+    bool assign(pthread_t dsp)
+    {
+        if (cores.empty()) return false;
+        const std::lock_guard<std::mutex> lock(mutex);
+        size_t slot = 0;
+        for (size_t index = 1; index < cores.size(); ++index)
+            if (users[cores[index]] < users[cores[slot]]) slot = index;
+        int assigned = cores[slot];
+        if (spare >= 0 && cores.size() >= 3 && users[assigned] > 0 && users[spare] == 0)
+            assigned = spare;
+        if (!pin(dsp, assigned)) return false;
+        active.push_back(this);
+        dspCore = assigned;
+        ++users[dspCore];
+        placeEmulators();
+        return true;
+    }
+
+private:
+    static void placeEmulators()
+    {
+        std::array<unsigned, CPU_SETSIZE> emulatorUsers{};
+        for (auto* instance : active) {
+            const int spare = instance->spare;
+            const bool overflow = spare >= 0 && users[spare] > 0;
+            int best = -1;
+            if (overflow && !instance->efficiency.empty()) {
+                // Keep the four fast cores available for DSP work. The fourth
+                // DSP already shares its core with the MPC audio thread.
+                best = *std::min_element(instance->efficiency.begin(), instance->efficiency.end(),
+                    [&](int a, int b) { return emulatorUsers[a] < emulatorUsers[b]; });
+            } else {
+                if (overflow && spare != instance->dspCore) best = spare;
+                for (auto it = instance->cores.rbegin(); it != instance->cores.rend(); ++it) {
+                    const int core = *it;
+                    if (core != instance->dspCore && (best < 0 || users[core] < users[best] ||
+                        (overflow && users[core] == users[best] && emulatorUsers[core] < emulatorUsers[best])))
+                        best = core;
+                }
+            }
+            if (best >= 0 && best != instance->emulatorCore && pin(instance->emulator, best))
+                instance->emulatorCore = best;
+            if (overflow && instance->emulatorCore >= 0)
+                ++emulatorUsers[instance->emulatorCore];
+        }
+    }
+
+    inline static std::mutex mutex;
+    inline static std::array<unsigned, CPU_SETSIZE> users{};
+    inline static std::vector<Placement*> active;
+    int spare = -1;
+    std::vector<int> efficiency;
+    std::vector<int> cores;
+    const pthread_t emulator = pthread_self();
+    int dspCore = -1;
+    int emulatorCore = -1;
+};
 
 }  // namespace fastcores

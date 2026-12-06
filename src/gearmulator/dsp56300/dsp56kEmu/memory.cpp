@@ -8,6 +8,7 @@
 #include "dsp.h"
 #include "error.h"
 #include "omfloader.h"
+#include "utils.h"
 
 namespace dsp56k
 {
@@ -49,7 +50,7 @@ namespace dsp56k
 			fillWithInitPattern();
 	}
 
-	Memory::Memory(const IMemoryValidator& _memoryMap, TWord _memSizeP, TWord _memSizeXY, TWord _brigedMemoryAddress/* = 0*/, TWord* _externalBuffer/* = nullptr*/)
+	Memory::Memory(const IMemoryValidator& _memoryMap, TWord _memSizeP, TWord _memSizeXY, TWord _brigedMemoryAddress/* = 0*/, TWord* _externalBuffer/* = nullptr*/, std::vector<MemoryMirror> _mirrors/* = {}*/)
 		: m_memoryMap(_memoryMap)
 		, m_size({_memSizeP, _memSizeXY, _memSizeXY})
 		, m_mem({nullptr})
@@ -60,23 +61,29 @@ namespace dsp56k
 		const auto pSize = calcPMemSize(_memSizeP, _memSizeXY, _brigedMemoryAddress);
 		const auto xySize = calcXYMemSize(_memSizeXY, _brigedMemoryAddress);
 
-		m_mmuBuffer.reset(new MemoryBuffer(pSize, xySize, _brigedMemoryAddress));
+		m_mmuBuffer.reset(new MemoryBuffer(pSize, xySize, _brigedMemoryAddress, _mirrors));
 
 		if(m_mmuBuffer->isValid())
 		{
 			x = m_mmuBuffer->ptrX();
 			y = m_mmuBuffer->ptrY();
 			p = m_mmuBuffer->ptrP();
+			m_mirrors = std::move(_mirrors);
 		}
 		else
 		{
+			// only the host MMU can show the same memory at two addresses
+			if(!_mirrors.empty())
+				LOG("Memory mirrors are not available without the host MMU, they are ignored");
+
 			m_mmuBuffer.reset();
 			auto* address = _externalBuffer;
 
 			if(!address)
 			{
-				m_buffer.resize(calcMemSize(_memSizeP, _memSizeXY, _brigedMemoryAddress), 0);
-				address = &m_buffer[0];
+				const auto wordCount = calcMemSize(_memSizeP, _memSizeXY, _brigedMemoryAddress);
+				m_buffer.resize(static_cast<size_t>(wordCount) + g_cacheLineSize / sizeof(TWord), 0);
+				address = alignedAddress(m_buffer.data());
 			}
 
 			// try to keep internal XY and P addresses as close together as possible
@@ -257,7 +264,7 @@ namespace dsp56k
 		return true;
 	}
 
-	bool Memory::saveAssembly(const char* _file, TWord _offset, const TWord _count, bool _skipNops, bool _skipDC, IPeripherals* _peripheralsX, IPeripherals* _peripheralsY) const
+	bool Memory::saveAssembly(const char* _file, TWord _offset, const TWord _count, bool _skipNops, bool _skipDC, const IPeripherals* _peripheralsX, const IPeripherals* _peripheralsY) const
 	{
 		std::ofstream out(_file, std::ios::trunc);
 
@@ -381,7 +388,8 @@ namespace dsp56k
 
 	void Memory::memTranslateAddress(EMemArea& _area, const TWord& _addr) const
 	{
-		if(m_mmuBuffer->isValid())
+		// m_mmuBuffer is null if the host MMU could not be used, do not dereference it
+		if(hasMmuSupport())
 			return;
 
 //		if(_addr >= m_bridgedMemoryAddress)

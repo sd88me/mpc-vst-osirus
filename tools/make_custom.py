@@ -3,16 +3,19 @@
 pieces (Bebas Neue, the section icons skin/parts/icon_*.png, the knob socket skin/parts/socket.png, the knob filmstrip) and
 laid out for the MPC instead of cropped from Galaxpel's pages. The live controls go over the drawn sockets.
     make_custom.py       writes vst/custom/layout.conf, images/ and vst.json
+    make_custom.py --art-only regenerates vst/images/page_*.png for the native skin
 Colours and sizes are the constants below."""
 import json
 import os
 import shutil
+import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
-INSTALL = "--install" in __import__("sys").argv       # write the plugin's real layout (vst/layout.conf, vst/images/page_*.png)
+ART_ONLY = "--art-only" in sys.argv
+INSTALL = ART_ONLY or "--install" in sys.argv         # write to the plugin's vst/ folder
 OUT = os.path.join(ROOT, "vst") if INSTALL else os.path.join(ROOT, "vst", "custom")
 PARTS = os.path.join(ROOT, "skin", "parts")
 FONT = os.path.join(ROOT, "vst", "fonts")
@@ -223,8 +226,8 @@ p = Page("PLAY", ["preset", "bank_index", "-", "-", "cutoff", "filter1_resonance
 # one display: ROM and status, BANK and PRESET, the engine's stats; beside it the wordmark over PANIC / RANDOM / INIT PATCH
 p.panel(8, 6, 1264, 192, "")
 wm = Image.open(os.path.join(PARTS, "wordmark.png")).convert("RGBA")
-wm = wm.resize((int(wm.width * 0.72), int(wm.height * 0.72)), Image.LANCZOS)
-p.im.paste(wm, (60, 14), wm)
+wm = wm.resize((int(wm.width * 0.48), int(wm.height * 0.48)), Image.LANCZOS)
+p.im.paste(wm, (100, 14), wm)
 lcd(p, 364, 14, 1262, 190)
 p.d.line((380, 132, 1246, 132), fill=(45, 51, 66), width=1)
 p.text(384, 34, "ROM", 18, INK_DIM)
@@ -406,7 +409,8 @@ row(p, 16, 1264, 400, [("knob", "osc2_shape_velocity", "OSC 2 SHAPE"), ("knob", 
                        ("knob", "fm_amount_velocity", "FM AMOUNT")])
 p.done()
 
-open(os.path.join(OUT, "layout.conf"), "w").write("\n".join(lines) + "\n")
+if not ART_ONLY:
+    open(os.path.join(OUT, "layout.conf"), "w").write("\n".join(lines) + "\n")
 if not INSTALL:
     v = json.load(open(os.path.join(ROOT, "vst", "vst.json")))
     v.update(name="Osirus Custom", layout="layout.conf", build={"root": "../..", "sources": [], "cflags": [], "libs": ["-lm"]})

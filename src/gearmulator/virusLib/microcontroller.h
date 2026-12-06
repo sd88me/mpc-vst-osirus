@@ -4,7 +4,6 @@
 
 #include "synthLib/deviceTypes.h"
 #include "synthLib/midiTypes.h"
-#include "synthLib/buildconfig.h"
 
 #include <list>
 #include <mutex>
@@ -33,40 +32,38 @@ public:
 	bool sendSysex(const synthLib::SysexBuffer& _data, std::vector<synthLib::SMidiEvent>& _responses, synthLib::MidiEventSource _source);
 
 	bool writeSingle(BankNumber _bank, uint8_t _program, const TPreset& _data);
+	bool loadMpcSingle(const TPreset& _data);
 	bool writeMulti(BankNumber _bank, uint8_t _program, const TPreset& _data);
 	bool requestMulti(BankNumber _bank, uint8_t _program, TPreset& _data);
 	bool requestSingle(BankNumber _bank, uint8_t _program, TPreset& _data);
-
-	// Move/schwung: lock-safe read of the current single-edit-buffer WITHOUT the
-	// receiveUpgradedPreset() side effect that requestSingle(EditBuffer) performs.
-	// requestSingle(EditBuffer) mutates the shared HDI08 TX parser, which races the
-	// audio thread's m_hdi08.exec() when called from the autosave refresh loop and
-	// can latch the preset-receive confirmation (stuck patch changes). This accessor
-	// only copies the cached buffer under the mutex, so the refresh never touches the
-	// parser. See virus_plugin.cpp child_handle_single_io().
+	// Copy the cached single edit buffer without consuming data from the DSP TX parser.
 	bool peekSingleEditBuffer(TPreset& _data) const;
 
 	void sendInitControlCommands(uint8_t _masterVolume = 0xff);
+	void sendControlCommand(ControlCommand command, uint8_t value);
 
 	void createDefaultState();
 	void process();
 
-#if !SYNTHLIB_DEMO_MODE
 	bool getState(std::vector<unsigned char>& _state, synthLib::StateType _type);
 	bool setState(const std::vector<unsigned char>& _state, synthLib::StateType _type);
 	bool setState(const std::vector<synthLib::SMidiEvent>& _events);
-#endif
 
 	void addDSP(DspSingle& _dsp, bool _useEsaiBasedMidiTiming);
 
 	void readMidiOut(std::vector<synthLib::SMidiEvent>& _midiOut);
 	void sendPendingMidiEvents(uint32_t _maxOffset);
+	void refillMidiQueues();	// audio thread, before each block, see Hdi08MidiQueue::refill
 	Hdi08MidiQueue& getMidiQueue(size_t _index) { return m_midiQueues[_index]; }
+	bool enableMidiTimestamps();
+	void enableHdi08FlowControl();
 
 	static PresetVersion getPresetVersion(const TPreset& _preset);
 	static PresetVersion getPresetVersion(uint8_t _versionCode);
 
 	static uint8_t calcChecksum(const synthLib::SysexBuffer& _data, size_t _offset = 5, size_t _count = std::numeric_limits<size_t>::max());
+	static synthLib::SysexBuffer createSingleDump(const ROMFile& _rom, BankNumber _bank, uint8_t _program, const TPreset& _preset, uint8_t _deviceId = OMNI_DEVICE_ID);
+	static synthLib::SysexBuffer createMultiDump(const ROMFile& _rom, BankNumber _bank, uint8_t _program, const TPreset& _preset, uint8_t _deviceId = OMNI_DEVICE_ID);
 
 	bool dspHasBooted() const;
 
@@ -80,9 +77,19 @@ public:
 	uint8_t getPartMidiChannel(uint8_t _part) const;
 	bool isPolyPressureForPageBEnabled() const;
 
-	void sendControlCommand(ControlCommand command, uint8_t value);
+	// From now on the C++ arpeggiator plays what the patches' arpeggiators play: every patch, and every change to Arp
+	// Mode, reaches the firmware with the arpeggiator off. The patches keep theirs, see virusLib::Arpeggiator
+	void useCppArpeggiator();
+
+	// For every MIDI channel, the patch whose arpeggiator plays there, nullptr if none: the single on the global
+	// channel in single mode. In multi mode the lowest enabled part on a channel, or the lowest one with an arpeggiator
+	void getArpeggiatorSingles(std::array<const TPreset*, 16>& _singles) const;
+
 private:
+	static bool isMultiPartParameter(uint8_t _param);
+	uint8_t firmwareArpMode(Page _page, uint8_t _param, uint8_t _value) const;
 	bool send(Page page, uint8_t part, uint8_t param, uint8_t value);
+	bool sendParameterChange(Page _page, uint8_t _part, uint8_t _param, uint8_t _value);
 	bool sendPreset(uint8_t program, const TPreset& _data, bool isMulti = false);
 	void writeHostBitsWithWait(uint8_t flag0, uint8_t flag1);
 	std::vector<dsp56k::TWord> presetToDSPWords(const TPreset& _preset, bool _isMulti) const;
@@ -102,9 +109,11 @@ private:
 	bool isPageSupported(Page _page) const;
 	void processHdi08Tx(std::vector<synthLib::SMidiEvent>& _midiEvents);
 	bool waitingForPresetReceiveConfirmation() const;
+	bool presetWriteInProgress() const;
 	void receiveUpgradedPreset();
+	bool processMIDI(const synthLib::SMidiEvent& _ev, FrontpanelState* _fpState);
 
-	static bool isValid(const TPreset& _preset);
+	static bool isValid(const TPreset& _preset, bool _isMulti);
 
 	Hdi08List m_hdi08;
 	std::vector<Hdi08TxParser> m_hdi08TxParsers;
@@ -116,7 +125,13 @@ private:
 	TPreset m_multiEditBuffer;
 
 	std::array<uint32_t, 256> m_globalSettings;
-	std::vector<std::vector<TPreset>> m_singles;
+	struct SingleBank
+	{
+		uint32_t romIndex;
+		uint32_t presetCount = 0;
+		std::vector<TPreset> writablePresets;
+	};
+	std::vector<SingleBank> m_singleBanks;
 
 	// Multi mode
 	std::array<TPreset,16> m_singleEditBuffers{};
@@ -134,21 +149,27 @@ private:
 	{
 		uint8_t program = 0;
 		bool isMulti = false;
-		TPreset data;
 	};
 
 	std::list<SPendingPresetWrite> m_pendingPresetWrites;
 
-	std::vector<std::pair<synthLib::MidiEventSource, synthLib::SysexBuffer>> m_pendingSysexInput;
-	std::vector<synthLib::SMidiEvent> m_midiOutput;
+	// MIDI input that waits until the DSP confirmed the presets it was sent, in the order it arrived
+	struct PendingInput
+	{
+		synthLib::SMidiEvent ev;
+		FrontpanelState* fpState = nullptr;
+	};
 
+	std::vector<PendingInput> m_pendingInput;
+	std::vector<synthLib::SMidiEvent> m_midiOutput;
+	std::vector<synthLib::SMidiEvent> m_dspMidiOutput;	// what the DSPs sent since readMidiOut
+
+	// The audio thread sends MIDI, the DSP thread sends pending presets in process() and the host saves and loads the
+	// state from a third one. Guards the presets, the global settings, the pending writes and inputs, the TX parsers
+	// and the writing side of the MIDI queues, and m_loadingState
 	mutable std::recursive_mutex m_mutex;
 	bool m_loadingState = false;
-
-	// Move/schwung: process() cycles a queued preset write has been stalled waiting for
-	// a preset-receive confirmation that never arrives; watchdog in process() gives up
-	// the wait once this passes a threshold. See process() for the full rationale.
-	uint32_t m_presetReceiveStall = 0;
+	bool m_cppArpeggiator = false;
 };
 
 }

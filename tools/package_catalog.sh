@@ -8,6 +8,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 MPC_VST="${MPC_VST:-$HOME/mpc-vst-plugins-postlaunch}"
 [ -f "$MPC_VST/tools/release.py" ] && [ -f "$MPC_VST/tools/sdk_zip.py" ] || { echo "need mpc-vst-plugins with tools/sdk_zip.py (MPC_VST)" >&2; exit 1; }
+MPC_VST="$(cd -- "$MPC_VST" && pwd)"
 DIR="sd88me - VST - Osirus"; SRC="$here/build/sdk/$DIR"
 [ -f "$SRC/VST/osirus-arm64.so" ] || { echo "missing $SRC: run ./build-sdk.sh first" >&2; exit 1; }
 VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC/plugin.json")
@@ -24,20 +25,42 @@ json.dump(m, open(sys.argv[2], "w"), indent=2)
 PY
 cp "$SRC/VST/osirus-arm64.so" "$st/osirus.so"
 cp -r "$here/release/osirus/." "$st/extra/"; cp "$here/LICENSE" "$here/CREDITS.md" "$st/extra/"
+if [ -f "$SRC/MPC-Plugin-SDK-LICENSE.txt" ]; then cp "$SRC/MPC-Plugin-SDK-LICENSE.txt" "$st/extra/"; fi
 # nothing of the user's may ride along: only the placeholders
 if find "$st" -type f | grep -v -E 'PUT_[A-Z_]+_HERE\.txt$' | grep -i -E '/(roms|banks)/|\.(bin|syx|mid)$|favourites'; then
   echo "refusing: user files in the package" >&2; exit 1
 fi
 printf '<PLUGIN name="Osirus" descriptiveName="Osirus" format="VST" category="Synth" manufacturer="sd88me" version="%s" file="osirus.so" uid="4f737253" isInstrument="1" fileTime="0" infoUpdateTime="0" numInputs="0" numOutputs="2" isShell="0"/>\n' "$VER" > "$st/entry.xml"
-python3 "$MPC_VST/tools/release.py" --so "$st/osirus.so" --skin "$st/$DIR" --entry "$st/entry.xml" --version "$VER" --extra "$st/extra:osirus" \
-  --user-data osirus/roms --user-data osirus/banks --user-data osirus/favourites.dat --user-files "$here/release/userfiles.json" \
-  --repo sd88me/mpc-vst-osirus --license GPL-3.0-only --id osirus --requires "your own Virus ROM (A, B or C)" \
-  --about "Access Virus A/B/C emulation with a native MPC panel, your own SysEx sound banks in sub-folders, RANDOM and named favourites." \
-  -o "$st/dist"
+(
+  cd "$st"
+  python3 "$MPC_VST/tools/release.py" --so osirus.so --skin "$DIR" --entry entry.xml --version "$VER" --extra extra:osirus \
+    --user-data osirus/roms --user-data osirus/banks --user-data osirus/favourites.dat --user-files "$here/release/userfiles.json" \
+    --repo sd88me/mpc-vst-osirus --license GPL-3.0-only --id osirus --requires "your own Virus ROM (A, B or C)" \
+    --about "Access Virus A/B/C emulation with a native MPC panel, your own SysEx sound banks in sub-folders, RANDOM and named favourites." \
+    -o dist
+)
 z=$(ls "$st/dist"/*.zip); cp "$z" "$out/Osirus-$VER-mpc-aarch64.zip"
 python3 "$MPC_VST/tools/catalog_check.py" "$out/Osirus-$VER-mpc-aarch64.zip" --catalog --expect-id osirus --expect-repo sd88me/mpc-vst-osirus
 python3 "$MPC_VST/tools/sdk_zip.py" "$out/Osirus-$VER-mpc-sdk.zip" "$out/Osirus-$VER-mpc-aarch64.zip"
-for f in "$out/Osirus-$VER-mpc-aarch64.zip" "$out/Osirus-$VER-mpc-sdk.zip"; do   # last guard: no ROM-like file in either zip
-  if python3 -I -m zipfile -l "$f" | grep -i -E '\.(bin|syx|rom)\b|\.mid\b' | grep -v PUT_; then echo "refusing: a ROM-like file in $f" >&2; exit 1; fi
-done
+python3 - "$out/Osirus-$VER-mpc-aarch64.zip" "$out/Osirus-$VER-mpc-sdk.zip" <<'PY'
+import re
+import sys
+from pathlib import PurePosixPath
+from zipfile import ZipFile
+
+for filename in sys.argv[1:]:
+    with ZipFile(filename) as archive:
+        corrupt = archive.testzip()
+        if corrupt is not None:
+            sys.exit(f"{filename}: corrupt archive member {corrupt}")
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+            path = PurePosixPath(member.filename)
+            private_dir = any(part.lower() in {"roms", "banks"} for part in path.parts[:-1])
+            placeholder = re.fullmatch(r"PUT_[A-Z_]+_HERE\.txt", path.name)
+            private_file = path.suffix.lower() in {".bin", ".rom", ".syx", ".mid"}
+            if private_file or path.name.lower() == "favourites.dat" or (private_dir and not placeholder):
+                sys.exit(f"{filename}: refusing private data in {member.filename}")
+PY
 ls -la "$out"/Osirus-"$VER"-mpc-*.zip

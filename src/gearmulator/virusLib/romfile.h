@@ -1,6 +1,7 @@
 #pragma once
 
-#include <thread>
+#include <atomic>
+#include <memory>
 #include <vector>
 #include <string>
 
@@ -52,7 +53,7 @@ public:
 	static std::string getMultiName(const TPreset& _preset);
 	static std::string getPresetName(const TPreset& _preset, uint32_t _first, uint32_t _last);
 
-	std::thread bootDSP(DspSingle& _dsp) const;
+		std::shared_ptr<const std::atomic<bool>> bootDSP(DspSingle& _dsp) const;
 
 	bool isValid() const { return m_bootRom.size > 0; }
 
@@ -113,6 +114,13 @@ public:
 
 	static uint32_t getRomBankCount(DeviceModel _model);
 
+	uint32_t getNumSingleBanks() const
+	{
+		if (isTIFamily())
+			return static_cast<uint32_t>(m_singles.size() / getSinglesPerBank());
+		return getRomBankCount(m_model);
+	}
+
 	const std::vector<uint8_t>& getDemoData() const { return m_demoData; }
 
 	std::string getFilename() const { return isValid() ? m_romFileName : std::string(); }
@@ -120,6 +128,10 @@ public:
 	const auto& getHash() const { return m_romDataHash; }
 
 	const auto& getRomFileData() const { return m_romFileData; }
+
+	// the OS version as printed in the firmware, lowercase, for example "v280g" (A), "vb_490t" (B), "vc_650b" (C)
+	const std::string& getOsVersion() const { return m_osVersion; }
+	static std::string readOsVersion(const std::vector<uint8_t>& _data);
 
 private:
 	std::vector<Chunk> readChunks(std::istream& _file) const;
@@ -140,6 +152,7 @@ private:
 	std::string m_romFileName;
 	std::vector<uint8_t> m_romFileData;
 	baseLib::MD5 m_romDataHash;
+	std::string m_osVersion;
 };
 
 }
