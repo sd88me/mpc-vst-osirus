@@ -42,7 +42,25 @@ printf '<PLUGIN name="Osirus" descriptiveName="Osirus" format="VST" category="Sy
 z=$(ls "$st/dist"/*.zip); cp "$z" "$out/Osirus-$VER-mpc-aarch64.zip"
 python3 "$MPC_VST/tools/catalog_check.py" "$out/Osirus-$VER-mpc-aarch64.zip" --catalog --expect-id osirus --expect-repo sd88me/mpc-vst-osirus
 python3 "$MPC_VST/tools/sdk_zip.py" "$out/Osirus-$VER-mpc-sdk.zip" "$out/Osirus-$VER-mpc-aarch64.zip"
-for f in "$out/Osirus-$VER-mpc-aarch64.zip" "$out/Osirus-$VER-mpc-sdk.zip"; do   # last guard: no ROM-like file in either zip
-  if python3 -I -m zipfile -l "$f" | grep -i -E '\.(bin|syx|rom)\b|\.mid\b' | grep -v PUT_; then echo "refusing: a ROM-like file in $f" >&2; exit 1; fi
-done
+python3 - "$out/Osirus-$VER-mpc-aarch64.zip" "$out/Osirus-$VER-mpc-sdk.zip" <<'PY'
+import re
+import sys
+from pathlib import PurePosixPath
+from zipfile import ZipFile
+
+for filename in sys.argv[1:]:
+    with ZipFile(filename) as archive:
+        corrupt = archive.testzip()
+        if corrupt is not None:
+            sys.exit(f"{filename}: corrupt archive member {corrupt}")
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+            path = PurePosixPath(member.filename)
+            private_dir = any(part.lower() in {"roms", "banks"} for part in path.parts[:-1])
+            placeholder = re.fullmatch(r"PUT_[A-Z_]+_HERE\.txt", path.name)
+            private_file = path.suffix.lower() in {".bin", ".rom", ".syx", ".mid"}
+            if private_file or path.name.lower() == "favourites.dat" or (private_dir and not placeholder):
+                sys.exit(f"{filename}: refusing private data in {member.filename}")
+PY
 ls -la "$out"/Osirus-"$VER"-mpc-*.zip

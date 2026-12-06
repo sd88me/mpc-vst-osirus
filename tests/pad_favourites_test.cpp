@@ -45,6 +45,14 @@ int main()
     assert(send(pads, 0x90, 24, 100) == Result::Recall);
     pads.setBank(0);
     assert(pads.take() == -1);
+    assert(send(pads, 0x90, 24, 100) == Result::Consume);
     assert(send(pads, 0x80, 24, 0) == Result::Consume);
     assert(send(pads, 0x90, 24, 100) == Result::Pass);
+    assert(send(pads, 0x80, 24, 0) == Result::Pass);
+    pads.setBank(-1);
+    assert(send(pads, 0x90, 24, 100) == Result::Pass);
+    assert(send(pads, 0x80, 24, 0) == Result::Pass);
+    pads.setBank(5);
+    assert(send(pads, 0x90, 24, 100) == Result::Pass);
+    assert(!pads.pending());
 }

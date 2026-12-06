@@ -10,7 +10,7 @@ class PadFavourites
 public:
     enum class MidiResult { Pass, Consume, Recall };
 
-    void setBank(int bank) { request_.store(bank << 8); }
+    void setBank(int bank) { request_.store(bank >= 1 && bank <= 4 ? bank << 8 : 0); }
     bool pending() const { return (request_.load() & 0xff) != 0; }
     int take() { return (request_.fetch_and(~0xff) & 0xff) - 1; }
 
@@ -43,6 +43,7 @@ public:
                 }
             }
         }
+        if (note == Note::Captured) return MidiResult::Consume;
         note = Note::Played;
         return MidiResult::Pass;
     }
