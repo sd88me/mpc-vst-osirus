@@ -3,6 +3,8 @@ extern "C" {
 #include "engine.h"
 }
 
+void osirus_flush_performance_trace(void* instance);
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -73,7 +75,7 @@ int main(int argc, char** argv)
     const bool paused = scenario == "paused";
     if (!std::isfinite(minutes) || !std::isfinite(patchInterval) || minutes <= 0 || patchInterval <= 0 ||
         !std::isfinite(blockPace) || blockPace < 1.0 || blockPace > 60.0 ||
-        count < 1 || count > 2 || cc7 < -1 || cc7 > 127 || velocity < 1 || velocity > 127 ||
+        count < 1 || count > 4 || cc7 < -1 || cc7 > 127 || velocity < 1 || velocity > 127 ||
         (scenario != "patches" && scenario != "held" && scenario != "idle" && !paused)) {
         fprintf(stderr, "invalid benchmark arguments\n");
         return 2;
@@ -108,6 +110,9 @@ int main(int argc, char** argv)
     const long total = std::max(1L, static_cast<long>(minutes * 60 * sampleRate / frames));
     const long perPatch = std::max(1L, static_cast<long>(patchInterval * sampleRate / frames));
     const long reportInterval = static_cast<long>(2.0 * sampleRate / frames);
+    const long traceInterval = static_cast<long>(0.1 * sampleRate / frames);
+    const bool tracing = std::getenv("OSIRUS_PERF_TRACE_DIR") != nullptr ||
+        access((std::string(argv[1]) + "/osirus-perf-trace").c_str(), F_OK) == 0;
     const auto start = Clock::now();
     double processStart = 0;
     double hostStart = 0;
@@ -155,6 +160,9 @@ int main(int argc, char** argv)
         }
         if (block >= 0) renderTimes.push_back(elapsed);
 
+        if (tracing && block % traceInterval == 0)
+            for (const auto& instance : instances) osirus_flush_performance_trace(instance.handle);
+
         std::this_thread::sleep_until(start + period * (block + warmup + 1));
         if (block >= reportInterval && block % reportInterval == 0) {
             for (auto& instance : instances) {
@@ -174,8 +182,13 @@ int main(int argc, char** argv)
     const auto processCpu = 100 * (cpuTime(CLOCK_PROCESS_CPUTIME_ID) - processStart) / measuredSeconds;
     std::sort(renderTimes.begin(), renderTimes.end());
     printf("RESULT process_cpu=%.2f driver_cpu=%.2f", processCpu, hostCpu);
-    if (!renderTimes.empty())
+    if (!renderTimes.empty()) {
         printf(" render_p99_us=%.2f render_max_us=%.2f", renderTimes[(renderTimes.size() - 1) * 99 / 100], renderTimes.back());
+        const auto deadlineUs = std::chrono::duration<double, std::micro>(period).count();
+        const auto missed = renderTimes.end() - std::upper_bound(renderTimes.begin(), renderTimes.end(), deadlineUs);
+        printf(" render_deadline_us=%.2f render_deadline_misses=%zu render_blocks=%zu",
+               deadlineUs, static_cast<size_t>(missed), renderTimes.size());
+    }
     putchar('\n');
     for (size_t index = 0; index < instances.size(); ++index) {
         const auto& instance = instances[index];

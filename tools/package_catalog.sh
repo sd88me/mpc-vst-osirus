@@ -8,6 +8,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 MPC_VST="${MPC_VST:-$HOME/mpc-vst-plugins-postlaunch}"
 [ -f "$MPC_VST/tools/release.py" ] && [ -f "$MPC_VST/tools/sdk_zip.py" ] || { echo "need mpc-vst-plugins with tools/sdk_zip.py (MPC_VST)" >&2; exit 1; }
+MPC_VST="$(cd -- "$MPC_VST" && pwd)"
 DIR="sd88me - VST - Osirus"; SRC="$here/build/sdk/$DIR"
 [ -f "$SRC/VST/osirus-arm64.so" ] || { echo "missing $SRC: run ./build-sdk.sh first" >&2; exit 1; }
 VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC/plugin.json")
@@ -30,11 +31,14 @@ if find "$st" -type f | grep -v -E 'PUT_[A-Z_]+_HERE\.txt$' | grep -i -E '/(roms
   echo "refusing: user files in the package" >&2; exit 1
 fi
 printf '<PLUGIN name="Osirus" descriptiveName="Osirus" format="VST" category="Synth" manufacturer="sd88me" version="%s" file="osirus.so" uid="4f737253" isInstrument="1" fileTime="0" infoUpdateTime="0" numInputs="0" numOutputs="2" isShell="0"/>\n' "$VER" > "$st/entry.xml"
-python3 "$MPC_VST/tools/release.py" --so "$st/osirus.so" --skin "$st/$DIR" --entry "$st/entry.xml" --version "$VER" --extra "$st/extra:osirus" \
-  --user-data osirus/roms --user-data osirus/banks --user-data osirus/favourites.dat --user-files "$here/release/userfiles.json" \
-  --repo sd88me/mpc-vst-osirus --license GPL-3.0-only --id osirus --requires "your own Virus ROM (A, B or C)" \
-  --about "Access Virus A/B/C emulation with a native MPC panel, your own SysEx sound banks in sub-folders, RANDOM and named favourites." \
-  -o "$st/dist"
+(
+  cd "$st"
+  python3 "$MPC_VST/tools/release.py" --so osirus.so --skin "$DIR" --entry entry.xml --version "$VER" --extra extra:osirus \
+    --user-data osirus/roms --user-data osirus/banks --user-data osirus/favourites.dat --user-files "$here/release/userfiles.json" \
+    --repo sd88me/mpc-vst-osirus --license GPL-3.0-only --id osirus --requires "your own Virus ROM (A, B or C)" \
+    --about "Access Virus A/B/C emulation with a native MPC panel, your own SysEx sound banks in sub-folders, RANDOM and named favourites." \
+    -o dist
+)
 z=$(ls "$st/dist"/*.zip); cp "$z" "$out/Osirus-$VER-mpc-aarch64.zip"
 python3 "$MPC_VST/tools/catalog_check.py" "$out/Osirus-$VER-mpc-aarch64.zip" --catalog --expect-id osirus --expect-repo sd88me/mpc-vst-osirus
 python3 "$MPC_VST/tools/sdk_zip.py" "$out/Osirus-$VER-mpc-sdk.zip" "$out/Osirus-$VER-mpc-aarch64.zip"

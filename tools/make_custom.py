@@ -226,8 +226,8 @@ p = Page("PLAY", ["preset", "bank_index", "-", "-", "cutoff", "filter1_resonance
 # one display: ROM and status, BANK and PRESET, the engine's stats; beside it the wordmark over PANIC / RANDOM / INIT PATCH
 p.panel(8, 6, 1264, 192, "")
 wm = Image.open(os.path.join(PARTS, "wordmark.png")).convert("RGBA")
-wm = wm.resize((int(wm.width * 0.72), int(wm.height * 0.72)), Image.LANCZOS)
-p.im.paste(wm, (60, 14), wm)
+wm = wm.resize((int(wm.width * 0.48), int(wm.height * 0.48)), Image.LANCZOS)
+p.im.paste(wm, (100, 14), wm)
 lcd(p, 364, 14, 1262, 190)
 p.d.line((380, 132, 1246, 132), fill=(45, 51, 66), width=1)
 p.text(384, 34, "ROM", 18, INK_DIM)

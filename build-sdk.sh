@@ -78,5 +78,5 @@ else
   [ -f build/sdk-native/params.json ] || { echo "run ./build-sdk.sh test once first (params.json for the default skin)" >&2; exit 1; }
   python3 "$SDK/tools/gen_ui.py" --params build/sdk-native/params.json --out "$FOLDER/Plugin Skins" >/dev/null
 fi
-python3 "$SDK/tools/validate.py" "$FOLDER" || true
+MPC_SDK="$SDK" python3 tools/validate_arm64.py "$FOLDER" || true
 echo "built: $FOLDER"

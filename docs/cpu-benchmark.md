@@ -24,6 +24,18 @@ perf report --stdio
 
 The initial One G2 profile attributed 1,073 of 1,376 DSP thread samples to generated code. A single block containing a 12-step `REP DIV` accounted for 532 samples. After the first divide step, the carry equals one whenever the accumulator is nonnegative. The ARM64 JIT folds that carry into the subtracted divisor, which reduces each later step in short unrolled loops to a conditional select and a shifted add.
 
+## Trace preset changes in the MPC application
+
+Create an `osirus-perf-trace` directory next to `roms` and reopen the project to start a diagnostic take. For a test host, set `OSIRUS_PERF_TRACE_DIR` to an existing writable directory. Reproduce the six preset recalls in the two-instance Virus C project through `CommerseSV`, then close the project so each instance finishes its trace. Move the CSVs out of the trigger directory and remove that directory before collecting headline measurements.
+
+```sh
+python3 tools/performance_trace.py /path/to/osirus-perf-trace/osirus-perf-*
+```
+
+Each instance has its own CSV. Sort its rows by monotonic `time_us` to correlate the two producers. `callback` records host frames, event count, offline flag and sample rate. `render` records requested PCM frames, available frames and offline flag. `produce` records published frames, ring fill, semaphore wait and DSP production time in microseconds. `preset` records the bank, zero-based program, recall duration and load result. `omitted` reports dropped audio events, dropped emulator events and events beyond the one-million-row limit. The performance trace uses fixed queues on the render and producer threads. The control worker writes the CSV.
+
+Collect `perf` separately with the event trace disabled. Profile a held chord and a patch sweep with the current Release build and the same ROM. Compare the hot generated blocks against the historical `REP DIV` result. `osirus_soak` accepts up to four instances for the scaling runs.
+
 ## MPC One G2 results
 
 The November 30, 2026 comparison used a standalone ARM64 test process on an MPC One G2 with kernel `6.18.44-imb-2026-08-10-rt6`, Virus C at 100% clock, a 1,024-frame DSP ring and a 128-frame host block at 44.1 kHz. Each run measured 7.2 seconds after two seconds of warmup. The reference used the engine from `47bff3a` with the same benchmark driver. Profiling was disabled for the table.

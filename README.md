@@ -4,7 +4,7 @@
 > **What's changed in this fork**
 >
 > - Osirus follows the MPC's tempo and song position for clock-synced patches and supports automatic **Bounce to Audio Track** on the One G2.
-> - DSP workers are distributed across available fast cores. The emulator and UI workers wait when idle, and the output reserve drops after the first key release to reduce playing latency.
+> - DSP workers are distributed across available fast cores. The emulator and UI workers wait when idle, and the ARM64 build maintains a 1,152-frame reserve during live playback.
 > - Smaller DSP and JIT allocations and shared ROM data reduce memory use. Removing an instance releases its DSP mappings and stops its workers.
 > - Edited presets survive project save and restore during DSP startup. The full Galaxpel artwork and 101-frame knobs are back, with improved menu and Q-Link visibility.
 >
@@ -19,7 +19,7 @@ and kin: aarch64, MPC OS 3.x), with a touchscreen skin and Q-Link control on eve
 
 ![The PLAY page](docs/screenshots/osirus-play.png)
 
-**Version 1.0.0.** The native plugin keeps the name and identity of 0.2.x so existing projects and Q-Link assignments can load.
+**Version 1.1.1.** The native plugin keeps the name and identity of 0.2.x so existing projects and Q-Link assignments can load. [MPC One Gen 2 qualification](docs/tests/2026-12-06-release-1.1.1.md)
 The upstream release was tested on a Live III with a Virus C ROM. The fork's unreleased changes have device and bench results on the One G2, described below. Hardware checks for this update cover Virus C. The plugin targets Gen2 devices and uses the DSP emulator's ARM64 JIT.
 
 *Osirus is an independent project, not affiliated with or endorsed by Access Music. "Virus" is the name of the instrument it emulates.*
@@ -78,7 +78,7 @@ headroom range and cannot undo it. A keyboard on any MIDI channel plays Osirus (
 ## Install
 Two zips per release, both for 64-bit MPCs (MPC OS 3.x):
 - `Osirus-<version>-mpc-sdk.zip`: one plugin folder to copy into the `VST2 Plugins` folder of a drive (on a Live III, `/nvme/VST2 Plugins/`). Put your ROM in
-  its `VST/osirus/roms/` and restart MPC.
+  `osirus/roms/` beside the binary named by `file64` in `plugin.json`, then restart MPC.
 - `Osirus-<version>-mpc-aarch64.zip`: the installer format below, for plugins listed in `MPC.settings`. It upgrades a 0.2.x install in place.
 
 | How you install it | Plugin folder | How to add your ROM |

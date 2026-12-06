@@ -38,6 +38,8 @@ Project reload restored the edited filter cutoff for both the default sound and 
 
 ## Full-fork comparison pending
 
+The 1.1.0 qualification measured the 1.0.0 distribution and 1.1.0 candidate under the same VST harness on MPC One Gen 2. It also recorded application memory during a project and bounce test. The complete application comparison below still needs equivalent cold starts. [1.1.0 qualification](tests/2026-12-05-release-1.1.0.md#arm64-harness-on-the-mpc-one-gen-2)
+
 The full source snapshot `3e60911` also includes later JIT, DSP scratch memory and skin changes. An integrated ARM64 development
 build passed the project reload checks in QEMU. In the QEMU stress comparison between two development builds, each recorded
 10,303 audio dropouts and final RSS went from 59,596 KiB to 61,116 KiB. Hardware RAM savings and real-time audio performance
@@ -47,3 +49,16 @@ For the hardware comparison, build `e6549ec` and `3e60911` in Release mode with 
 hashes. Use the same MPC, firmware, project and ROM. From equivalent cold starts, record peak and settled memory with one and
 then two instances, with the skin open and closed, and after removing both instances. Track system `MemAvailable`, host PSS and
 `Private_Hugetlb`, image-cache size and audio dropouts separately.
+
+## Dispatch pages and Galaxpel
+
+Compare Release builds with `OSIRUS_JIT_DISPATCH_BLOCK_ENTRIES=16384` and `8192` (128 and 64 KiB on ARM64). Use the same skin in both runs. Repeat from an equivalent start with zero, one, two and four instances and capture loading, steady playback, then removal. Use both cold presets and repeated recalls to check whether the smaller pages affect boot or sustained audio. Preserve the existing default until hardware shows a repeatable saving with comparable audio and recall timing.
+
+```sh
+ssh DEVICE sh -s -- PID 10 1 < tools/mpc_memory.sh
+python3 tools/skin_memory.py /path/to/reference/Plugin\ Skins /path/to/candidate/Plugin\ Skins
+```
+
+Pass the actual test-process or MPC application PID to the memory sampler. It reports DSP mappings and JIT dispatch mappings independently, along with ordinary PSS, locked memory, private huge pages and the system-wide filmstrip cache. Dispatch PSS includes the default shared block and any private blocks that are resident. Executable JIT code needs separate attribution. Record the sampling phases and the two binary hashes alongside the logs.
+
+For the Galaxpel comparison, use one binary across both skins. Start from equivalent cache states, visit the same pages and menus, and capture the change in filmstrip cache and ordinary PSS. The skin inventory reports compressed PNG size and the calculated footprint of one RGBA surface per PNG. Check that the knob has 101 frames in both generated skins. The MPC measurements establish RAM use.

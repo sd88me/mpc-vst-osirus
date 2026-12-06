@@ -9,7 +9,7 @@ k + 1 = the k-th popup of params.lock, the front end's order). Widgets marked wh
     python3 tools/make_tui.py              # -> skins/   (build-sdk.sh copies it to Plugin Skins/)
     python3 tools/make_tui.py --preview    # also docs/skin-preview/<tab>.png, composed offline (Titillium at the MPC's text scale)"""
 import hashlib, json, os, re, shutil, sys
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 from make_lite_skin import menu_regions, page_regions
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -475,7 +475,13 @@ def tiles(art, kids, a):
 
 
 # Keys that are not in 0.2.11's layout: RANDOM on PLAY between PANIC and INIT PATCH
-EXTRA_KEYS = {"PLAY": [("random_patch", "RANDOM", 182, 236, 104, 44)], "BANKS": [("random_patch", "RANDOM", 932, 126, 128, 58)]}
+EXTRA_KEYS = {
+    "PLAY": [("reload_patch", "RELOAD", 70, 185, 104, 40),
+             ("fav_save", "+FAV", 182, 185, 104, 40),
+             ("fav_delete", "-FAV", 294, 185, 104, 40),
+             ("random_patch", "RANDOM", 182, 236, 104, 44)],
+    "BANKS": [("random_patch", "RANDOM", 932, 126, 128, 58)],
+}
 # 0.2.11's BANKS header had the preset field over the bank field's right arrow (240..800 over 25..275): start it after the bank field
 FIX = {}
 
@@ -555,11 +561,20 @@ def layout_tab(name, fn, spec):
         cy -= 86
         button(kids, key, "%d %d %d %d" % (cx - w // 2, cy - h // 2, w, h), save(key_image(w, h, cap, True), "key_%s_%dx%d_on.png" % (key, w, h)),
                save(key_image(w, h, cap, False), "key_%s_%dx%d_off.png" % (key, w, h)))
+    if name == "BANKS":
+        d.text((680, 74), "PAD FAVOURITES", font=F(19), fill=INK, anchor="mt")
+        labels = ("OFF", "1-16", "17-32", "33-48", "49-64")
+        for i, caption in enumerate(labels):
+            x, w, h = 504 + i * 72, 67, 29
+            tag = f"pad_fav_bank_{i}"
+            on = save(key_image(w, h, caption, True, size=17), tag + "_on.png")
+            off = save(key_image(w, h, caption, False, size=17), tag + "_off.png")
+            button(kids, "pad_fav_bank", f"{x} 95 {w} {h}", on, off, i, len(labels), tag)
     layouts = sub_tabs(name, spec, pos)
     qlink_frames = {rect for layout in layouts for _, rect in layout}
     panels = [pick_panel(key, PARAMS[key]["options"], cx, cy, ind, qlink_frames if key in QLINK_CLEAR_POPUPS else ())
               for key, cx, cy, ind in popup_specs]
-    if any(k == "button" and a.get("key") == "fav_save" for k, a in spec["items"]):
+    if name == "PLAY" or any(k == "button" and a.get("key") == "fav_save" for k, a in spec["items"]):
         panels.append(keyboard())
     pages = []
     for sub, bl in enumerate(layouts):
@@ -629,16 +644,23 @@ def check_frames(p):
 KB_ROWS = [("1234567890", ["kb_bksp"]), ("QWERTYUIOP", []), ("ASDFGHJKL-", []), ("ZXCVBNM", ["kb_space"])]
 
 
-def kb_cap(w, h, text, lit):
+def kb_key_face(w, h, lit):
     im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
     d.rounded_rectangle((0, 3, w - 1, h - 1), 7, fill=BEZEL + (255,))
     d.rounded_rectangle((0, 3 if lit else 0, w - 1, h - (1 if lit else 5)), 7, fill=(ACCENT if lit else BOX) + (255,), outline=ACCENT + (255,), width=2)
+    return im
+
+
+def kb_key_caption(face, text, lit):
+    w, h = face.size
     f = F(32)
     while f.size > 14 and f.getlength(text) > w - 12:
         f = F(f.size - 1)
-    d.text((w // 2, (h - 2) // 2 + (2 if lit else 0)), text, font=f, fill=(DARK_TEXT if lit else INK) + (255,), anchor="mm")
-    return im
+    inked = face.copy()
+    ImageDraw.Draw(inked).text((w // 2, (h - 2) // 2 + (2 if lit else 0)), text,
+                             font=f, fill=(DARK_TEXT if lit else INK) + (255,), anchor="mm")
+    return inked
 
 
 def keyboard():
@@ -646,23 +668,44 @@ def keyboard():
     ind = ["IndexedEnabling/1/2/Parameter %d" % LOCK.index("kb_open")]
     im = Image.new("RGB", (1280, 628), PANEL)
     d = ImageDraw.Draw(im)
-    d.rounded_rectangle((20, 8, 1260, 620), 12, fill=(34, 39, 51), outline=ACCENT, width=2)
+    panel_fill = (34, 39, 51)
+    d.rounded_rectangle((20, 8, 1260, 620), 12, fill=panel_fill, outline=ACCENT, width=2)
     d.text((52, 52), "FAVOURITE NAME", font=F(30), fill=ACCENT, anchor="lm")
     box(d, 300, 24, 1232, 80, 6)
     max_chars = int(re.search(r"kFavNameMax = (\d+)", open(os.path.join(ROOT, "src", "params_gen.h")).read()).group(1))
     d.text((1218, 52), "MAX %d CHARACTERS" % max_chars, font=F(20), fill=DIM, anchor="rm")
-    kids = [entry("kb panel", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": save(im, "kb_panel.png")},
-                  "0 0 1280 628")]
+    # The strips overlap the flat interior so filtering at the clip edges
+    # cannot expose a seam through the panel.
+    kids = [image("keyboard backdrop", "0 0 1280 628", colour=hexc(PANEL)),
+            image("keyboard body", "20 8 1241 613", colour=hexc(panel_fill))]
+    kids.extend(backdrop_layers(im, [(rect, None) for rect in
+                  ((0, 0, 1280, 92), (0, 600, 1280, 628),
+                   (0, 84, 40, 608), (1240, 84, 1280, 608))]))
     kids.append(entry("kb name", "Label", {"version": 1, "textStyle": text_style(42, hexc(DISPLAY_INK), "left verticallyCentred", "Bold"),
                                            "type": "Value", "handleName": "Data"}, "316 24 760 56", P("fav_name")))
     kw, kh, gap, x0, y0 = 98, 84, 8, 64, 100
+    faces = {}
 
     def kbkey(k, cap, x, y, w):
-        slug = "c%d" % ord(cap) if len(cap) == 1 else cap.lower()   # one character: a unique name on the case-insensitive drive
-        on = save(kb_cap(w, kh, cap, True), "kb_%s_%d_on.png" % (slug, w))
-        off = save(kb_cap(w, kh, cap, False), "kb_%s_%d_off.png" % (slug, w))
-        kids.append(entry(k, "Button", {"version": 2, "onImage": on, "offImage": off, "buttonId": 1, "numButtonsInGroup": 1,
-                                        "handleName": "Data", "gestureBehaviour": GESTURE}, "%d %d %d %d" % (x, y, w, kh), remap=P(k)))
+        window = (6, 20, w - 6, kh - 20)
+        left, top, right, bottom = window
+        if w not in faces:
+            face = kb_key_face(w, kh, False)
+            overlay = face.copy()
+            overlay.paste(BOX + (1,), window)
+            well = Image.new("RGB", (right - left, bottom - top), BOX)
+            faces[w] = face, kb_key_face(w, kh, True), save_shared_image(overlay), save_shared_image(well)
+        face, pressed, off, well = faces[w]
+        caption = kb_key_caption(face, cap, False)
+        kids.append(image(k + " legend background",
+                          f"{x + left} {y + top} {right - left} {bottom - top}", well))
+        left, top, right, bottom = crop = ImageChops.difference(caption, face).convert("RGB").getbbox()
+        kids.append(image(k + " caption", f"{x + left} {y + top} {right - left} {bottom - top}",
+                          save_shared_image(caption.crop(crop))))
+        # The host draws the pressed button before its parameter notification.
+        # Its opaque artwork must cover the resting caption at that point.
+        on = save_shared_image(kb_key_caption(pressed, cap, True))
+        button(kids, k, f"{x} {y} {w} {kh}", on, off)
     for r, (chars, extra) in enumerate(KB_ROWS):
         y = y0 + r * (kh + gap)
         x = x0 + r * 30

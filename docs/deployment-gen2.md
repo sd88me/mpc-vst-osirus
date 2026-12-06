@@ -1,32 +1,33 @@
-# Compiler et déployer Osirus sur MPC Gen 2
+# Build and deploy Osirus on MPC Gen 2
 
-Osirus cible les MPC autonomes Gen 2 en AArch64. Ce plan suit le build natif de `build-sdk.sh` et les deux formats produits par `tools/package_catalog.sh`. Le support des plugins externes par la voie `VST2 Plugins` demande MPC OS 3.10.1 ou ultérieur et les options **Enable Enhancements** et **External Plugin Support** dans **Preferences → Enhancements (Beta)**. Relever le firmware de la MPC visée avant de choisir la voie d'installation. [Installation Osirus](../README.md#install) · [Guide du SDK Akai](https://github.com/inmusic-software/mpc-plugin-builder-sdk/blob/main/docs/install-and-test.md)
+Osirus targets AArch64 Gen 2 standalone MPCs. This guide follows the native build in `build-sdk.sh` and the two package formats produced by `tools/package_catalog.sh`. External plugin support through `VST2 Plugins` requires MPC OS 3.10.1 or later and the **Enable Enhancements** and **External Plugin Support** options under **Preferences → Enhancements (Beta)**. Record the target MPC's firmware before choosing an installation method. [Installing Osirus](../README.md#install) · [Akai SDK guide](https://github.com/inmusic-software/mpc-plugin-builder-sdk/blob/main/docs/install-and-test.md)
 
-## 1. Préparer le build
+## 1. Prepare the build
 
-- Travailler depuis la racine du dépôt dans un shell Bash sur Linux ou WSL x86-64. Vérifier Docker et son accès au moteur, Python 3 avec Pillow, G++, CMake, Ninja, Git, `unzip` et `sha256sum`. Exécuter les builds et les tests en série dans un même checkout, car des commandes partagent les mêmes sorties intermédiaires.
-- Régler `MPC_VST` sur un chemin absolu vers un checkout de `mpc-vst-plugins` qui contient `wrapper/engine.h` et les outils `release.py`, `catalog_check.py` et `sdk_zip.py` dans `tools/`. Les scripts ont des valeurs par défaut différentes pour `MPC_VST`. Régler `MPC_SDK` seulement pour remplacer le SDK fourni dans `vendor/mpc-plugin-builder-sdk`.
-- Pour les tests audio ou une Beta privée, régler `OSIRUS_ROMS` sur le dossier de ROMs détenues par l'utilisateur. Si `tests/data/legacy-0.2.11.chunk` manque, le test le génère avec le tag `v0.2.11` et l'historique de `MPC_VST`. Garder la ROM et ce fichier de test dans un emplacement privé. [Test hôte](../tests/run.sh) · [Génération de l'état historique](../tests/make_legacy_chunk.sh)
-- Relever le commit Osirus et les modifications locales incluses, la version de `plugin.json`, la version ou révision du SDK, la révision de `MPC_VST` et les options hors défaut comme `OSIRUS_AUDIO_RING_FRAMES`. Pour une installation, relever aussi le modèle, le firmware, le volume, la voie utilisée et la version en place.
+- Work from the repository root in Bash on x86-64 Linux or WSL. Verify Docker and access to its engine, Python 3 with Pillow, G++, CMake, Ninja, Git, `unzip` and `sha256sum`. Run builds and tests sequentially in a single checkout because some commands share intermediate outputs.
+- Set `MPC_VST` to an absolute path to a checkout of `mpc-vst-plugins` that contains `wrapper/engine.h` and the `release.py`, `catalog_check.py` and `sdk_zip.py` tools in `tools/`. The scripts use different defaults for `MPC_VST`. Set `MPC_SDK` only to override the SDK supplied in `vendor/mpc-plugin-builder-sdk`.
+- For audio tests or a private Beta, set `OSIRUS_ROMS` to the directory containing ROMs you own. If `tests/data/legacy-0.2.11.chunk` is missing, the test generates it using tag `v0.2.11` and the history of `MPC_VST`. Keep the ROM and this test file in a private location. [Host test](../tests/run.sh) · [Legacy state generation](../tests/make_legacy_chunk.sh)
+- Record the Osirus commit and any included local changes, the version in `plugin.json`, the SDK version or revision, the `MPC_VST` revision and any non-default options such as `OSIRUS_AUDIO_RING_FRAMES`. For an installation, also record the model, firmware, volume, installation method and currently installed version.
 
-## 2. Compiler, valider et empaqueter la Release
+## 2. Build, validate and package the Release
 
-Après avoir exporté `MPC_VST` et, pour les tests, `OSIRUS_ROMS` dans le shell, lancer les commandes suivantes. Le validateur SDK est appelé séparément, car `build-sdk.sh` continue après un échec de la validation interne. Si une ROM ou une fixture manque, consigner les tests bloqués et poursuivre les contrôles du paquet que les entrées disponibles permettent d'établir. [Build SDK](../build-sdk.sh) · [Empaquetage](../tools/package_catalog.sh)
+The AArch64 SDK build defaults to a 1,152-frame live reserve and can allocate the spare fast core to the fourth DSP when the host's affinity allows it. Set `OSIRUS_LIVE_RESERVE_FRAMES` to 768 or 1536 to reproduce those comparison configurations. The x86 host build defaults to 768. [ARM64 hardware checks](tests/2026-12-05-four-instance-reserve.md#release-build-default)
+
+Export `MPC_VST` in the shell and export `OSIRUS_ROMS` for tests, then run the following commands. Run the SDK validator separately because `build-sdk.sh` continues if internal validation fails. If a ROM or fixture is missing, record the blocked tests and complete the package checks that the available inputs support. [SDK build](../build-sdk.sh) · [Packaging](../tools/package_catalog.sh)
 
 ```bash
 ./build-sdk.sh test
 ```
 
-Examiner le résultat des tests avant de poursuivre. Les échecs du plugin sont à corriger avant l'installation.
+Review the test results before proceeding. Fix plugin failures before installation.
 
 ```bash
 (
   set -euo pipefail
-  sdk="${MPC_SDK:-$PWD/vendor/mpc-plugin-builder-sdk}"
   folder='build/sdk/sd88me - VST - Osirus'
 
   ./build-sdk.sh
-  python3 "$sdk/tools/validate.py" "$folder"
+  python3 tools/validate_arm64.py "$folder" --strict
   ./tools/package_catalog.sh
 
   version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$folder/plugin.json")
@@ -39,35 +40,37 @@ Examiner le résultat des tests avant de poursuivre. Les échecs du plugin sont 
 )
 ```
 
-Examiner les avertissements du validateur. Extraire le ZIP retenu dans un dossier de préparation vierge sous `build/`, puis contrôler le manifeste, les skins et le binaire désigné par `file64`. Comparer le SHA-256 de ce binaire avec celui du build validé. Vérifier l'identité Release `OsrS`, les références des fichiers et l'absence de ROMs, banques, favoris et états de test. Les fichiers texte d'instructions livrés dans les dossiers de données peuvent rester dans le paquet. Pour la voie SDK, relancer le validateur sur le dossier plugin extrait. Pour la voie OpenMPC, conserver le résultat du contrôle catalogue effectué par `tools/package_catalog.sh`.
+The ARM64 entry point runs the SDK checks with `file32` optional. Extract the selected ZIP into an empty staging directory under `build/`, then run `tools/validate_arm64.py` against the extracted plugin folder. Add `--params` when a dump from the same binary is available. Compare the SHA-256 of the binary specified by `file64` with the validated build. Check the Release identity `OsrS` and confirm the archive is free of ROMs, banks, favourites and test state. Text instructions shipped in the data directories can stay in the package. For OpenMPC, keep the catalog check result from `tools/package_catalog.sh`.
 
-Pour une **Beta privée**, `./build-sdk.sh beta` produit `build/sdk/sd88me - VST - Osirus 2 Beta` avec l'identité `OsrB`. Valider ce dossier séparément et relever le SHA-256 de `VST/osirus2beta-arm64.so`. Le dossier Beta peut déjà contenir la ROM de l'utilisateur. Le réserver à la MPC de test autorisée et utiliser un projet de test dédié. [Mode Beta](../build-sdk.sh)
+For a **private Beta**, `./build-sdk.sh beta` produces `build/sdk/sd88me - VST - Osirus 2 Beta` with identity `OsrB`. Validate that directory separately and record the SHA-256 of `VST/osirus2beta-arm64.so`. The Beta directory may already contain the user's ROM. Use it only on the authorized test MPC with a dedicated test project. [Beta mode](../build-sdk.sh)
 
-## 3. Sauvegarder et installer sur la MPC
+## 3. Back up and install on the MPC
 
-Identifier la MPC, le volume et le dossier actif. Pour une mise à jour, garder la voie existante et relever les emplacements. Vérifier qu'une copie lisible du dossier en place ou le ZIP précédent est disponible. Sauvegarder séparément `roms/`, `banks/` et `favourites.dat` sous le répertoire de données actif. Pour OpenMPC ou `install.sh`, sauvegarder aussi le `MPC.settings` actif avant l'opération. Stocker les sauvegardes hors des dossiers parcourus par le navigateur de plugins. Sauvegarder et fermer le projet en cours avant un remplacement ou un redémarrage. [Sauvegardes Osirus](../README.md#backing-up-your-favourites-and-sounds)
+Identify the MPC, volume and active directory. For an update, keep the existing installation method and record the locations. Confirm you have a readable copy of the current directory or the previous ZIP. Separately back up `roms/`, `banks/` and `favourites.dat` from the active data directory. For OpenMPC or `install.sh`, also back up the active `MPC.settings` before proceeding. Store backups outside directories scanned by the plugin browser. Save and close the current project before replacing the plugin or restarting. [Osirus backups](../README.md#backing-up-your-favourites-and-sounds)
 
-| Voie | Opération | Répertoire de données |
+| Method | Procedure | Data directory |
 |---|---|---|
-| SDK, `VST2 Plugins` | Extraire `Osirus-<version>-mpc-sdk.zip`, puis copier le dossier entier `sd88me - VST - Osirus` dans `VST2 Plugins` à la racine du volume choisi. Remettre les données utilisateur, redémarrer MPC pour recharger le plugin et ses skins, puis ouvrir **External Plugins**. | `VST/osirus/` dans le dossier du plugin. |
-| OpenMPC ou `install.sh` | Sélectionner le ZIP local `Osirus-<version>-mpc-aarch64.zip` dans OpenMPC Plugin Manager. Pour une installation manuelle, suivre le `INSTALL.md` du ZIP, vérifier l'option `-t` avant de lancer `install.sh` et prévoir l'arrêt puis le redémarrage de MPC. `/nvme/Synths` est l'exemple Live III du README. | `osirus/` dans le dossier du plugin. |
+| SDK, `VST2 Plugins` | Extract `Osirus-<version>-mpc-sdk.zip`, then copy the entire `sd88me - VST - Osirus` directory into `VST2 Plugins` at the root of the selected volume. Restore user data, restart MPC to reload the plugin and its skins, then open **External Plugins**. | `osirus/` beside the binary named by `file64`. The catalog-derived ZIP puts both at the plugin directory root. The unpackaged `build-sdk.sh` output puts them under `VST/`. |
+| OpenMPC or `install.sh` | Select the local `Osirus-<version>-mpc-aarch64.zip` in OpenMPC Plugin Manager. For manual installation, follow `INSTALL.md` in the ZIP, check the `-t` option before running `install.sh` and plan to stop and restart MPC. The README uses `/nvme/Synths` as its Live III example. | `osirus/` inside the plugin directory. |
 
-Vérifier qu'une seule copie Release avec l'identité `OsrS` est active. Vérifier le SHA-256 du binaire à la destination lorsque l'accès le permet et indiquer dans le relevé quel fichier a été contrôlé. En cas d'échec, relever la sortie du gestionnaire ou de l'installateur, puis vérifier l'état du dossier et de l'enregistrement du plugin avant de réessayer.
+Confirm that only one Release copy with identity `OsrS` is active. Check the destination binary's SHA-256 when access allows and record which file you checked. If installation fails, capture the manager or installer output, then check the plugin directory and registration before retrying.
 
-## 4. Faire la recette et consigner le résultat
+## 4. Run acceptance tests and record the results
 
-Utiliser `$akai-mpc-plugin-testing` pour compléter ces vérifications dans l'application MPC avec l'artefact installé et une ROM privée connue. Sélectionner les cas concernés par le changement et par la voie choisie.
+Use `$akai-mpc-plugin-testing` to complete these checks in the MPC application with the installed artifact and a known private ROM. Select cases that apply to the change and installation method.
 
-| Cas | Observation attendue |
+| Case | Expected observation |
 |---|---|
-| `REL-01`, `CNT-01` | Osirus apparaît sur la piste, charge la ROM prévue et conserve les données lors d'une mise à jour. Comparer les hashes des fichiers utilisateur avant et après l'installation si celle-ci doit les conserver à l'identique. |
-| `AUD-01`, `UI-02`, `PAR-02` | Les notes et accords de la séquence de référence produisent du son. L'écran tactile, la molette et les Q-Links agissent sur les contrôles attendus. |
-| `STA-03`, `STA-04` | Une copie d'un projet de la version précédente s'ouvre avec le bon son et les affectations attendues. Un preset modifié dans un projet de test conserve ses valeurs et son rendu à la réouverture. |
-| `AUD-05` | **Bounce to Audio Track** produit un clip qui joue avec la source coupée et après réouverture. Vérifier aussi **Resample L + R** si cette voie fait partie de la recette. |
-| `LIF-01` | Avec deux instances, l'une continue à jouer après le retrait de l'autre. Le retrait de la dernière et la réouverture du projet se terminent sans blocage. |
+| `REL-01`, `CNT-01` | Osirus appears on the track, loads the intended ROM and retains data during an update. Compare user file hashes before and after installation if exact preservation is required. |
+| `AUD-01`, `UI-02`, `PAR-02` | The notes and chords in the reference sequence produce audio. The touchscreen, encoder and Q-Links operate the expected controls. |
+| `STA-03`, `STA-04` | A copy of a project from the previous version opens with the correct sound and expected mappings. A preset edited in a test project retains its values and sound after reopening. |
+| `AUD-05` | **Bounce to Audio Track** produces a clip that plays with the source muted and continues to play after reopening the project. Also check **Resample L + R** if it is in scope. |
+| `LIF-01` | With two instances loaded, one keeps playing after the other is removed. Removing the last instance and reopening the project both complete without hanging. |
 
-Pour chaque cas, consigner `Pass`, `Fail`, `Blocked` ou `N/A`, l'observation et le modèle avec son firmware. Ajouter la version, les révisions, la voie d'installation, les SHA-256 et la date. Reporter dans `tested.json` les résultats matériels destinés au registre du projet. Les essais historiques y servent de référence pour les versions et scénarios qu'ils mentionnent. [Registre des essais](../tested.json)
+Record `Pass`, `Fail`, `Blocked` or `N/A` for each case, along with the observation, model and firmware. Include the version, revisions, installation method, SHA-256 hashes and date. Add hardware results intended for the project's test register to `tested.json`. Historical tests document the versions and scenarios each entry identifies. [Test register](../tested.json)
 
-## 5. Revenir à la version précédente
+## 5. Restore the previous version
 
-Si le plugin ne se charge pas, déstabilise MPC ou altère un projet de référence, suspendre les essais et fermer le projet. Restaurer l'installation précédente par la même voie, ainsi que ses données sauvegardées. Pour le SDK, retirer le dossier candidat du volume scanné, remettre le dossier précédent et redémarrer MPC. Avec OpenMPC ou `install.sh`, réinstaller le paquet précédent et rétablir l'enregistrement depuis la sauvegarde de `MPC.settings` si l'installation a laissé cet état incohérent. Effectuer cette restauration de configuration avec MPC arrêté et après avoir vérifié quelles modifications sont intervenues depuis la sauvegarde. Confirmer la version rétablie, le son et l'ouverture d'une copie du projet de référence.
+After the first successful favourites edit in 1.1.0, `favourites.dat` uses the sparse version 2 format. Keep the pre-update file for rollback to a version 1 reader. Preserve the newer file separately if it contains edits you want to recover with 1.1.0.
+
+If the plugin fails to load, destabilizes MPC or alters a reference project, suspend testing and close the project. Restore the previous installation using the same method and restore its backed-up data. For SDK installation, remove the candidate directory from the scanned volume, put back the previous directory and restart MPC. With OpenMPC or `install.sh`, reinstall the previous package and restore registration from the `MPC.settings` backup if the installation left it inconsistent. Stop MPC and review changes made since the backup before restoring that configuration. Confirm the restored version, audio output and ability to open a copy of the reference project.

@@ -143,3 +143,7 @@ endif()
 # This should use ${PROJECT_SOURCE_DIR}/source if the top level of the repo
 # has the top level cmakelists.txt file.
 target_include_directories(dsp56kEmu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
+if(DEFINED OSIRUS_JIT_DISPATCH_BLOCK_ENTRIES)
+	set_property(SOURCE jitblockchain.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+		OSIRUS_JIT_DISPATCH_BLOCK_ENTRIES=${OSIRUS_JIT_DISPATCH_BLOCK_ENTRIES})
+endif()

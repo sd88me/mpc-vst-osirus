@@ -46,7 +46,7 @@ std::string ROMFile::readOsVersion(const std::vector<uint8_t>& _data)
 	if(result == _data.end())
 		return {};
 
-	const auto bracketOpen = std::find(result + static_cast<int32_t>(key.size()) + 1, _data.end(), '[');
+	const auto bracketOpen = std::find(result + key.size(), _data.end(), '[');
 	if(bracketOpen == _data.end())
 		return {};
 
@@ -84,7 +84,7 @@ bool ROMFile::initialize()
 
 	const auto chunks = readChunks(*dsp);
 
-	if (chunks.empty())
+	if (chunks.empty() || chunks.front().items.size() < 2)
 		return false;
 
 	m_bootRom.size = chunks[0].items[0];
@@ -249,17 +249,17 @@ std::vector<ROMFile::Chunk> ROMFile::readChunks(std::istream& _file) const
 
 		// Read buffer
 		Chunk chunk;
-		//file.read(reinterpret_cast<char *>(&chunk->chunk_id), 1);
-		_file.read(reinterpret_cast<char*>(&chunk.chunk_id), 1);
-		_file.read(reinterpret_cast<char*>(&chunk.size1), 1);
-		_file.read(reinterpret_cast<char*>(&chunk.size2), 1);
+		if(!_file.read(reinterpret_cast<char*>(&chunk.chunk_id), 1) ||
+			!_file.read(reinterpret_cast<char*>(&chunk.size1), 1) ||
+			!_file.read(reinterpret_cast<char*>(&chunk.size2), 1))
+			return {};
 
 		// Virus A and old Virus B OSs have fewer chunks, the first chunk id tells how many
 		// (OS 2.8 starts at 3, OS 2.52 at 2)
 		if(i == 0 && lastChunkId == 4 && chunk.chunk_id < lastChunkId)
 			lastChunkId = chunk.chunk_id;
 
-		if(chunk.chunk_id != lastChunkId - i)
+		if(chunk.chunk_id != lastChunkId - i || chunk.size1 == 0)
 			return {};
 
 		// Format uses a special kind of size where the first byte should be decreased by 1
@@ -268,7 +268,8 @@ std::vector<ROMFile::Chunk> ROMFile::readChunks(std::istream& _file) const
 		for (uint32_t j = 0; j < len; j++)
 		{
 			uint8_t buf[3];
-			_file.read(reinterpret_cast<char*>(buf), 3);
+			if(!_file.read(reinterpret_cast<char*>(buf), 3))
+				return {};
 			chunk.items.emplace_back((buf[0] << 16) | (buf[1] << 8) | buf[2]);
 		}
 
