@@ -1,7 +1,7 @@
 # Vendored source
 
-- `gearmulator/` comes from [Gearmulator 2.2.28](https://github.com/dsp56300/gearmulator/releases/tag/2.2.28)
-  at `70a8632284e8602c942336a83585394fd23d870e`. The Virus library comes from `source/axel/virusLib`,
+- `gearmulator/` comes from [Gearmulator 2.2.30](https://github.com/dsp56300/gearmulator/releases/tag/2.2.30)
+  at `451e71abb1bd4c7edb35d7fc7d514456270c7218`. The Virus library comes from `source/axel/virusLib`,
   the two framework libraries from `source/framework`, and libresample from `source/3rdparty/libresample`.
   DSP56300 comes from `source/cpu/dsp56300` at `8b731966f9792789adc39fe180a8cf68508f816a`, with AsmJit
   at `3577608cab0bc509f856ebf6e41b2f9d9f71acc4`. The source layout in this repository follows the MPC build.
