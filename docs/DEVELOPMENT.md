@@ -20,15 +20,15 @@ Repo `~/mpc-vst-osirus` (local git, nothing pushed). GPL-3.0, Gen2/aarch64 only.
   (the Move's 45%/35% distorted a Virus C on the Live III). 254+ parameters (append only, `vst/params.lock`).
 - **Offline:** `./build.sh test` (x86 wrapper host test, PASSED); `build/x86/osirus_engine_test <dir with roms/>` passes for A, B, C
   (boot, notes, presets, bank/patch tiles, INIT, state chunk). aarch64 probe under QEMU matches x86.
-- **Device (user's MPC Live III, OS 3.9.1):** **0.1.9 is installed** at `/nvme/Synths/sd88me - VST - Osirus/` (registered in
-  `pluginList-arm-64bit`; MPC.settings backups beside it), loaded for the user to test (OSC+VOICE merged page, taller header steppers).
-  Confirmed by the user earlier: loads, sounds, banks and tile steppers OK, Virus C distortion fixed by the 100% clock.
-  Not yet reported: data wheel stepping presets, Q-Link column outlines on every page, the merged OSC page, MOD page on a Virus A.
+- **Device (user's MPC Live III, OS 3.9.1, `root@192.168.2.217` over key login; the VPN must be off):** Osirus 1.0.0 is installed as a native
+  plugin in `/nvme/VST2 Plugins/sd88me - VST - Osirus/` (`osirus.so`, ROMs in `osirus/roms/`: Virus A and C, no B). It is NOT in
+  `/nvme/Synths` (that was the 0.1.9 install). 2026-12-12: the ROM-switch leak fix (memorybuffer.cpp) was swapped in by hand
+  (`osirus.so` copied over, `systemctl restart acvs`), 6 A<->C switches on the PLAY page's SETUP ROM knob: MPC RSS and VSZ flat.
 - **ROMs:** user's test zips (`dist-local/`, gitignored) carry their Virus A (`.mid` pair) and C (`.BIN`) ROMs, staged in the scratchpad
   `ex/roms` (copy again from the user's own ROM folder if gone). **Never commit or publish them.** ROM folder on the device:
   `<plugin folder>/osirus/roms/`; the engine picks the first by model (A before B before C); ROM NUMBER on PLAY selects.
 - **Redeploy recipe:** `./build.sh all`; `python3 ~/mpc-vst-plugins/tools/release.py --so vst/build/aarch64/osirus.so --skin "vst/build/skin/sd88me - VST - Osirus" --entry vst/build/pluginlist-entry.xml --version X --extra <dir with roms>:osirus --repo sd88me/mpc-vst-osirus --license GPL-3.0-only --id osirus -o dist-local`;
-  unzip with `python3 -I -m zipfile -e`, tar over ssh to the Live III (`root@<live3-address>`, key login), `sh install.sh -y -t /nvme/Synths`.
+  unzip with `python3 -I -m zipfile -e`, tar over ssh to the Live III (`root@<live3-address>`, key login), `sh install.sh -y -t /nvme/Synths` for the installer zip; for a quick test of a new build, copy `osirus.so` into the VST2 Plugins folder above (cp to a temp name, then mv) and restart acvs.
   **Installing restarts MPC: ask first.** (Once it printed "Job for acvs.service canceled" and changed nothing: run again.) The osirus build needs
   mpc-vst-plugins on `main` at or after PR #524 (`vs=0`).
 - **Live III screen/control:** `ssh -f -N -L 6721:127.0.0.1:6720 root@<live3-address>`, then `curl localhost:6721/screen.png?half=1`, `/tap?x=&y=`,
