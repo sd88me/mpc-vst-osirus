@@ -6,7 +6,7 @@ and kin: aarch64, MPC OS 3.x), with a touchscreen skin and Q-Link control on eve
 
 ![The PLAY page](docs/screenshots/osirus-play.png)
 
-**Status: 1.0.0.** A new native plugin with the same name and identity as 0.2.x: projects and Q-Link assignments made with 0.2.x load in it.
+**Status: 1.0.1.** A new native plugin with the same name and identity as 0.2.x: projects and Q-Link assignments made with 0.2.x load in it.
 Tested on an MPC Live III with a Virus C ROM: sound, every page, banks, presets, favourites and RANDOM. Virus A and B are untested in 1.0. Gen1 devices and the Force are not supported (the emulator's JIT has no 32-bit ARM backend).
 
 *Osirus is an independent project, not affiliated with or endorsed by Access Music. "Virus" is the name of the instrument it emulates.*
