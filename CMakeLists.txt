@@ -47,3 +47,6 @@ target_link_libraries(osirus_romcheck PRIVATE osirus_dsp)
 
 add_executable(osirus_soak test/soak.cpp)
 target_link_libraries(osirus_soak PRIVATE osirus_dsp)
+
+add_executable(osirus_switch test/switch_rss.cpp)
+target_link_libraries(osirus_switch PRIVATE osirus_dsp)

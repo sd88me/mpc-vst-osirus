@@ -91,7 +91,7 @@ namespace dsp56k
 
 		// The Windows way: Allocate a buffer via VirtualAlloc, release it before mapping any buffer but keep the base ptr. Use that base ptr to map views and pray that they re still free to use
 		// The Linux way: Allocate a buffer via mmap, keep that buffer and use subsequent mmaps to grab a portion of the existing buffer
-		auto* basePtr = createBasePtr(totalAddressRange * sizeof(TWord));
+		auto* basePtr = createBasePtr(totalAddressRange);   // MPC port: totalAddressRange is already in bytes; * sizeof(TWord) reserved 4x too much (576 MB never mapped over, and never freed)
 
 		if(!basePtr)
 			return;
@@ -329,11 +329,11 @@ namespace dsp56k
 	{
 		if(m_basePtr == nullptr)
 			return;
-		/* as we remapped the whole block, we do not need to free the block as a whole again as we already did by unmapping our chunks
+		// MPC port: unmap the whole reservation. The chunks were unmapped one by one already, but anything of the block that was never
+		// mapped over (the old 4x oversize, any failed setup) stayed reserved for the life of the process: ~576 MB lost per emulator restart.
 		errno = 0;
 		if(munmap(m_basePtr, m_basePtrSize))
 			LOG("Failed to unmap base ptr, err=" << errno);
-		*/
 		m_basePtr = nullptr;
 		m_basePtrSize = 0;
 	}
