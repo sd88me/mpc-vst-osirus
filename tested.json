@@ -29,5 +29,12 @@
     "firmware": "MPC OS 3.10.1",
     "date": "2026-11-18",
     "note": "Upgraded from 0.2.10 by the OpenMPC Plugin Manager (local zip): favourites, ROMs and banks kept byte-identical. README backup and restore over SSH tried. Not tried after the upgrade: playing every page, project save and reload."
+  },
+  {
+    "version": "1.0.1",
+    "device": "MPC Live III (Gen2)",
+    "firmware": "MPC OS build 20261129170449 (version number not read from the About screen)",
+    "date": "2026-12-12",
+    "note": "ROM-switch memory leak fix: osirus.so copied over 1.0.0 in VST2 Plugins by hand (not through the installer or Plugin Manager), MPC restarted. Six Virus A <-> C switches on the PLAY page: MPC resident memory flat at 608 MB, free RAM flat at about 5.1 GB. Virus B was not tried (no B ROM on the device); rapid switching not tried."
   }
 ]
