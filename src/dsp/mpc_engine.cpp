@@ -30,10 +30,15 @@ static void eng_midi(void *i, const uint8_t *m, int n) { api->on_midi(i, m, n, M
 static void eng_set(void *i, const char *k, const char *v) { api->set_param(i, k, v); }
 static int eng_get(void *i, const char *k, char *b, int n) { return api->get_param(i, k, b, n); }
 static void eng_render(void *i, int16_t *out, int frames) { api->render_block(i, out, frames); }
+void osirus_song_pos(void* instance, double ppq, double bpm, int playing, int frames,
+                     double hostSampleRate, double engineOffset);
+static void eng_song_pos(void* i, double ppq, double bpm, int playing, int frames) {
+    osirus_song_pos(i, ppq, bpm, playing, frames, 44100.0, 0.0);
+}
 
-static const mpc_engine_t engine = { eng_create, eng_destroy, eng_midi, eng_set, eng_get, eng_render };
+static const mpc_engine_t engine = { eng_create, eng_destroy, eng_midi, eng_set, eng_get, eng_render, nullptr, eng_song_pos };
 
 extern "C" const mpc_engine_t *mpc_engine(void) {
-    if (!api) api = move_plugin_init_v2(nullptr);
-    return api ? &engine : nullptr;
+    static const auto* const initialized_api = (api = move_plugin_init_v2(nullptr));
+    return initialized_api ? &engine : nullptr;
 }

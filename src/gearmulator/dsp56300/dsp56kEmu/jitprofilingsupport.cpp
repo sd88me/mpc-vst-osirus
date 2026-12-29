@@ -1,6 +1,9 @@
 #include "jitprofilingsupport.h"
 
+#include <cstdlib>
+
 #include <fstream>
+#include <cstdlib>
 
 #include "disasm.h"
 #include "dsp.h"
@@ -31,8 +34,8 @@ namespace dsp56k
 		std::filesystem::create_directory(dir);
 		m_rootPath = dir.string();
 #elif defined(DSP56K_USE_PERF_JIT_PROFILING)
-		m_rootPath = "/tmp/dsp56300_profiling_src";
-		mkdir("/tmp", 0777);
+		const auto* sourceDirectory = std::getenv("OSIRUS_JIT_SOURCE_DIR");
+		m_rootPath = sourceDirectory && *sourceDirectory ? sourceDirectory : "/tmp/dsp56300_profiling_src";
 		mkdir(m_rootPath.c_str(), 0777);
 #endif
 
@@ -74,7 +77,16 @@ namespace dsp56k
 		if(iJIT_IsProfilingActive() != iJIT_NOTHING_RUNNING)
 			return true;
 #endif
-		return false;	// FIXME: Can we determine if we are being profiled with perf? Set to true manually for now if needed
+#ifdef DSP56K_USE_PERF_JIT_PROFILING
+		// perf offers no API to ask whether we are being profiled, so it is opt-in via environment.
+		// With DSP56K_PERF_JIT=1 we write /tmp/perf-<pid>.map, which lets perf symbolize JIT blocks
+		// and the trampoline instead of reporting them all as an anonymous [JIT] region.
+		if(const char* env = std::getenv("DSP56K_PERF_JIT"))
+			return env[0] != 0 && env[0] != '0';
+		if(const char* env = std::getenv("OSIRUS_PERF_JIT"))
+			return env[0] == '1' && env[1] == '\0';
+#endif
+		return false;
 	}
 
 	void JitProfilingSupport::addJitBlock(JitBlockRuntimeData& b)

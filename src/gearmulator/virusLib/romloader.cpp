@@ -1,7 +1,5 @@
 #include "romloader.h"
 
-#include <algorithm>
-
 #include "midiFileToRomData.h"
 
 #include "baseLib/filesystem.h"
@@ -31,22 +29,35 @@ namespace virusLib
 
 	std::vector<ROMFile> ROMLoader::findROMs(const std::string& _path, const DeviceModel _model /*= DeviceModel::ABC*/)
 	{
-		std::vector<std::string> files;
-
-		if(isABCFamily(_model))
+		std::vector<ROMFile> roms;
+		visitROMs(_path, _model, [&roms](const CatalogEntry&, ROMFile&& _rom)
 		{
-			files = findFiles(_path, ".bin", ROMFile::getRomSizeModelABC(), ROMFile::getRomSizeModelABC());
+			roms.emplace_back(std::move(_rom));
+		});
+		return roms;
+	}
 
-			const auto midiFileNames = findFiles(_path, ".mid", g_midiSizeMinABC, g_midiSizeMaxABC);
-
-			files.insert(files.end(), midiFileNames.begin(), midiFileNames.end());
-		}
-		else
+	std::vector<ROMLoader::CatalogEntry> ROMLoader::catalog(const std::string& _path, const DeviceModel _model,
+		const std::function<bool()>& _cancelled)
+	{
+		std::vector<CatalogEntry> entries;
+		visitROMs(_path, _model, [&entries](const CatalogEntry& _entry, ROMFile&&)
 		{
-			files = findFiles(_path, ".bin", g_binSizeTImin, g_binSizeTImax);
-		}
+			entries.push_back(_entry);
+		}, _cancelled);
+		if(_cancelled && _cancelled())
+			return {};
+		return entries;
+	}
 
-		return initializeRoms(files, _model);
+	ROMFile ROMLoader::loadROM(const CatalogEntry& _entry)
+	{
+		auto file = loadFile(_entry.filename);
+		if(!file.isValid() || file.type == MidiPresets)
+			return ROMFile::invalid();
+		if(isABCFamily(_entry.model) && detectModel(file.data) != _entry.model)
+			return ROMFile::invalid();
+		return makeROM(std::move(file), _entry);
 	}
 
 	ROMFile ROMLoader::findROM(const DeviceModel _model/* = DeviceModel::ABC*/)
@@ -101,7 +112,7 @@ namespace virusLib
 		if(!midiLoader.load(data.data, true))
 			return {};
 
-		data.data = midiLoader.getData();
+		data.data = std::move(midiLoader).getData();
 
 		if(data.data.size() != (ROMFile::getRomSizeModelABC()>>1))
 		{
@@ -127,25 +138,9 @@ namespace virusLib
 
 	DeviceModel ROMLoader::detectModel(const std::vector<uint8_t>& _data)
 	{
-		// examples
-		// A: (C)ACCESS [08-20-2001-16:58:54][v280g]
-		// B: (C)ACCESS [12-23-2003-14:43:27][VB_490T]
-		// C: (C)ACCESS [11-10-2003-12:15:42][vc_650b]
-
-		const std::string key = "(C)ACCESS [";
-		const auto result = std::search(_data.begin(), _data.end(), std::begin(key), std::end(key));
-		if(result == _data.end())
+		const auto versionString = ROMFile::readOsVersion(_data);
+		if(versionString.empty())
 			return DeviceModel::Invalid;
-
-		const auto bracketOpen = std::find(result+static_cast<int32_t>(key.size())+1, _data.end(), '[');
-		if(bracketOpen == _data.end())
-			return DeviceModel::Invalid;
-
-		const auto bracketClose = std::find(bracketOpen+1, _data.end(), ']');
-		if(bracketClose == _data.end())
-			return DeviceModel::Invalid;
-
-		const auto versionString = baseLib::filesystem::lowercase(std::string(bracketOpen+1, bracketClose-1));
 
 		const auto test = [&versionString](const char* _key)
 		{
@@ -167,96 +162,74 @@ namespace virusLib
 		return DeviceModel::Invalid;
 	}
 
-	std::vector<ROMFile> ROMLoader::initializeRoms(const std::vector<std::string>& _files, const DeviceModel _model)
+	ROMFile ROMLoader::makeROM(FileData&& _file, const CatalogEntry& _entry)
 	{
-		if(_files.empty())
-			return {};
-
-		std::vector<FileData> fileDatas;
-		fileDatas.reserve(_files.size());
-
-		for (const auto& file : _files)
+		if(!_entry.presetsFilename.empty())
 		{
-			auto data = loadFile(file);
-			if(!data.isValid())
+			auto presets = loadFile(_entry.presetsFilename);
+			if(presets.type != MidiPresets)
+				return ROMFile::invalid();
+
+			_file.data.insert(_file.data.end(), presets.data.begin(), presets.data.end());
+		}
+		return ROMFile(std::move(_file.data), std::move(_file.filename), _entry.model);
+	}
+
+	void ROMLoader::visitROMs(const std::string& _path, const DeviceModel _model,
+		const std::function<void(const CatalogEntry&, ROMFile&&)>& _visitor,
+		const std::function<bool()>& _cancelled)
+	{
+		const auto cancelled = [&] { return _cancelled && _cancelled(); };
+		if(cancelled())
+			return;
+		const auto abc = isABCFamily(_model);
+		auto files = abc
+			? findFiles(_path, ".bin", ROMFile::getRomSizeModelABC(), ROMFile::getRomSizeModelABC())
+			: findFiles(_path, ".bin", g_binSizeTImin, g_binSizeTImax);
+
+		std::vector<std::string> presets;
+		if(abc)
+		{
+			if(cancelled())
+				return;
+			// Identify MIDI companions up front, retaining paths only. Binary ROMs come first.
+			for(const auto& path : findFiles(_path, ".mid", g_midiSizeMinABC, g_midiSizeMaxABC))
+			{
+				if(cancelled())
+					return;
+				const auto file = loadFile(path);
+				if(file.type == MidiPresets)
+					presets.push_back(path);
+				else if(file.type == MidiRom)
+					files.push_back(path);
+			}
+		}
+
+		size_t presetIndex = 0;
+		for(const auto& path : files)
+		{
+			if(cancelled())
+				return;
+			auto file = loadFile(path);
+			if(!file.isValid() || file.type == MidiPresets)
+				continue;
+			const auto model = isTIFamily(_model) ? _model : detectModel(file.data);
+			if(model == DeviceModel::Invalid)
 				continue;
 
-			fileDatas.emplace_back(std::move(data));
-		}
+			CatalogEntry entry{path, {}, model};
+			if(file.type == MidiRom && presetIndex < presets.size())
+				entry.presetsFilename = presets[presetIndex];
 
-		if(fileDatas.empty())
-			return {};
-
-		std::vector<ROMFile> roms;
-		roms.reserve(fileDatas.size());
-
-		std::vector<const FileData*> presets;
-
-		for (const auto& fd : fileDatas)
-		{
-			if(fd.type == MidiPresets)
-				presets.push_back(&fd);
-		}
-
-		for (const auto& fd : fileDatas)
-		{
-			if(fd.type == MidiPresets)
+			if(cancelled())
+				return;
+			auto rom = makeROM(std::move(file), entry);
+			if(!rom.isValid())
 				continue;
 
-			DeviceModel model;
-
-			if(isTIFamily(_model))
-			{
-				// model is specified externally as firmware has every model inside
-				model = _model;
-			}
-			else
-			{
-				model = detectModel(fd.data);
-
-				if(model == DeviceModel::Invalid)
-				{
-					// disable load if model is not detected, because we now have other synths that have roms of the same size
-//					assert(false && "retry model detection for debugging purposes below");
-					detectModel(fd.data);
-					continue;
-//					model = _model;	// Must be based on DSP 56362 or hell breaks loose
-				}
-			}
-
-			if(fd.type == BinaryRom)
-			{
-				// load as-is
-				auto& rom = roms.emplace_back(fd.data, fd.filename, model);
-				if(!rom.isValid())
-					roms.pop_back();
-			}
-			else if(fd.type == MidiRom)
-			{
-				// try to combine with presets
-				if(presets.empty())
-				{
-					// none available, use without presets
-					auto& rom = roms.emplace_back(fd.data, fd.filename, model);
-					if(!rom.isValid())
-						roms.pop_back();
-				}
-				else
-				{
-					// build data with presets included and create rom
-					auto& p = *presets.front();
-					auto data = fd.data;
-					data.insert(data.end(), p.data.begin(), p.data.end());
-
-					auto& rom = roms.emplace_back(data, fd.filename, model);
-					if(!rom.isValid())
-						roms.pop_back();
-					else if(presets.size() > 1)
-						presets.erase(presets.begin());	// do not use preset file more than once if we have multiple
-				}
-			}
+			if(!entry.presetsFilename.empty() && presetIndex + 1 < presets.size())
+				++presetIndex; // Reuse the final companion if more MIDI OS files remain.
+			_visitor(entry, std::move(rom));
 		}
-
-		return roms;
 	}
 }

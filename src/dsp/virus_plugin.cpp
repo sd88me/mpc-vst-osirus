@@ -30,10 +30,16 @@
 #include <errno.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <linux/futex.h>
 #include <signal.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <algorithm>
+#include <array>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
 #include <vector>
 #include <string>
 #include <atomic>
@@ -47,10 +53,18 @@
 #include "virusLib/deviceModel.h"
 #include "synthLib/midiToSysex.h"
 #include "dsp56kEmu/audio.h"
-#include "dsp56kEmu/semaphore.h"
+#if defined(__aarch64__)
+#include "dsp56kEmu/jit.h"
+#endif
+#include "dsp56kBase/semaphore.h"
+#include "baseLib/filesystem.h"
 #include "synthLib/audioTypes.h"
 #include "synthLib/midiTypes.h"
+#include "mpc_midi_clock.h"
+#include "mpc_offline_midi.h"
 #include "program_selection.h"
+#include "boot_file_cache.h"
+#include "performance_trace.h"
 
 /* Plugin API v2 (inline definitions to avoid path issues) */
 extern "C" {
@@ -89,7 +103,6 @@ typedef struct plugin_api_v2 {
  * ===================================================================== */
 
 #define DEVICE_RATE         46875.0f
-#define AUDIO_RING_SIZE     8192
 #define EMU_CHUNK           64
 #define OUTPUT_GAIN         0.7f
 /* Headroom. A hot Virus patch (several voices, high velocity) clips the emulated Virus's own output stage, before OUTPUT LEVEL can act: the
@@ -100,15 +113,34 @@ typedef struct plugin_api_v2 {
 #define HEADROOM_CC7        100
 #define HEADROOM_MAKEUP     1.9f
 #define MIDI_FIFO_SIZE      4096  /* bytes */
-#define RING_TARGET_FILL    768   /* ~17ms at 44100 Hz — extra headroom for note-on bursts */
+// Keep the startup reserve throughout live playback, including after note release.
+#ifndef OSIRUS_LIVE_RESERVE_FRAMES
+#if defined(__aarch64__)
+#define OSIRUS_LIVE_RESERVE_FRAMES 1152
+#else
+#define OSIRUS_LIVE_RESERVE_FRAMES 768
+#endif
+#endif
+static constexpr int liveReserve = OSIRUS_LIVE_RESERVE_FRAMES;
+static constexpr int offlineRenderChunk = 512;
+static constexpr int resampleMaxOut = EMU_CHUNK + 4;
+// The producer stops at the reserve or the offline request, plus at most one chunk.
+static constexpr int AUDIO_RING_SIZE = liveReserve <= 768 ? 1024 : 2048;
 #define VIRUS_STATE_VERSION 3
+
+static_assert(liveReserve == 768 || liveReserve == 1152 || liveReserve == 1536, "Unsupported live reserve");
+static_assert(liveReserve % EMU_CHUNK == 0, "The startup prefill writes whole chunks");
+static_assert(std::max(liveReserve, offlineRenderChunk) + resampleMaxOut < AUDIO_RING_SIZE,
+              "The stereo ring must hold both reserves and the final producer chunk");
+static_assert(std::atomic<int>::is_always_lock_free && sizeof(std::atomic<int>) == 4,
+              "Linux futexes require a 32-bit lock-free word");
 
 static const host_api_v1_t *g_host = nullptr;
 
 /* Microsecond clock */
-static int64_t now_us() {
+static int64_t now_us(clockid_t clock = CLOCK_MONOTONIC) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (clock_gettime(clock, &ts) != 0) return 0;
     return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
@@ -125,12 +157,15 @@ static void plugin_log(const char *fmt, ...) {
     g_host->log(msg);
 }
 
-/* Crash-safe log: writes to a dedicated file with immediate flush. */
+/* The diagnostic log and immutable caches are shared across live instances. */
+static std::mutex g_resources_mutex;
+static size_t g_active_instances = 0;
 static FILE *g_vlog = nullptr;
 static void vlog(const char *fmt, ...) {
+    const char *path = getenv("OSIRUS_LOG");
+    if (!path || !*path) return;
+    const std::lock_guard<std::mutex> lock(g_resources_mutex);
     if (!g_vlog) {
-        const char *path = getenv("OSIRUS_LOG");
-        if (!path || !*path) return;
         g_vlog = fopen(path, "a");
     }
     if (!g_vlog) return;
@@ -573,6 +608,15 @@ static const virus_param_t g_params[] = {
     {"input_ringmod",        "Input RingMod",    VIRUS_PAGE_B, 99, 0, 127, VIRUS_MODEL_BC, NO_OPTS},
 };
 static const int NUM_PARAMS = sizeof(g_params) / sizeof(g_params[0]);
+
+/* Internal FIFO record: Program Change, preset, bank LSB, then one byte per
+ * saved parameter. Its length distinguishes it from ordinary MIDI messages. */
+static constexpr int REFERENCE_PRESET_HEADER_SIZE = 3;
+static constexpr int REFERENCE_PRESET_SIZE = REFERENCE_PRESET_HEADER_SIZE + NUM_PARAMS;
+static constexpr uint8_t PARAM_NOT_SAVED = 0xff;
+static_assert(REFERENCE_PRESET_SIZE > 8 && REFERENCE_PRESET_SIZE <= UINT8_MAX);
+constexpr int BANK_SLOTS = 12;
+constexpr int PATCH_SLOTS = 32;
 static constexpr int VIRUS_MAX_BANKS = 64;       /* ROM + user banks (bank_index 0..63: a data wheel click / Q-Link event stays one bank) */
 static constexpr int VIRUS_MAX_ROM_BANKS = 32;   /* the ROM scan stops here (a Virus C has 8) */
 static constexpr int VIRUS_MAX_PRESETS_PER_BANK = 128;
@@ -583,9 +627,37 @@ static constexpr int VIRUS_MAX_USER_BANKS = VIRUS_MAX_BANKS;   /* the ROM's bank
  * User preset banks (loaded from .mid files in banks/ folder)
  * ===================================================================== */
 
-struct user_bank_t {
+using user_preset_t = std::array<uint8_t, 256>;
+using user_bank_presets_t = std::vector<user_preset_t>;
+
+struct FileStamp {
+    dev_t device;
+    ino_t inode;
+    off_t size;
+    timespec modified, changed;
+
+    bool operator==(const FileStamp& rhs) const {
+        return device == rhs.device && inode == rhs.inode && size == rhs.size &&
+               modified.tv_sec == rhs.modified.tv_sec && modified.tv_nsec == rhs.modified.tv_nsec &&
+               changed.tv_sec == rhs.changed.tv_sec && changed.tv_nsec == rhs.changed.tv_nsec;
+    }
+};
+
+static std::optional<FileStamp> file_stamp(const std::string& path, bool directory = false) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0 || !(directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)))
+        return {};
+    return FileStamp{st.st_dev, st.st_ino, st.st_size, st.st_mtim, st.st_ctim};
+}
+
+using RomCatalog = std::vector<virusLib::ROMLoader::CatalogEntry>;
+using FileSet = std::vector<std::pair<std::string, FileStamp>>;
+static osirus::BootFileCache<RomCatalog, FileSet> g_rom_catalog;
+static osirus::BootFileCache<virusLib::ROMFile, FileSet> g_rom_cache;
+static osirus::BootFileCache<user_bank_presets_t, FileStamp> g_bank_cache;
+
+struct user_bank_info_t {
     char name[32];
-    virusLib::ROMFile::TPreset presets[128];
     int preset_count;
 };
 
@@ -595,22 +667,56 @@ struct user_bank_t {
  * ===================================================================== */
 
 struct virus_shm_t {
+    std::unique_ptr<osirus::PerformanceTrace> perfTrace;
+
     /* Audio ring buffer (child writes, parent reads) */
     int16_t audio_ring[AUDIO_RING_SIZE * 2];
-    volatile int ring_read;
-    volatile int ring_write;
+    std::atomic<int> ring_read{0};
+    std::atomic<int> ring_write{0};
+    // Absolute engine-rate output frame requested by the host. -1 permits live prefetch.
+    std::atomic<int64_t> offlineUntil{-1};
+    osirus::MpcOfflineMidi offlineMidi;
+    std::atomic<unsigned> offlineMidiLate{0}, offlineMidiDropped{0};
+
+    osirus::MpcMidiClock midiClock;
+    std::atomic<uint32_t> clockGeneration{0};
+    std::atomic<uint32_t> transportGeneration{0};
+    std::atomic<int64_t> firstResampledDspFrame{0};
 
     /* MIDI input FIFO (parent writes, child reads)
-     * Format: [len, byte0, byte1, byte2, ...] per message, len=1..8 */
+     * Format: [len, payload...] per record. Normal MIDI payloads are 1..8 bytes. */
     uint8_t midi_buf[MIDI_FIFO_SIZE];
     volatile int midi_read;
     volatile int midi_write;
 
     /* Control flags */
-    volatile int child_ready;       /* child sets when boot complete */
-    volatile int child_shutdown;    /* parent sets to request shutdown */
+    std::atomic<bool> child_ready{false};
+    std::atomic<bool> child_shutdown{false};
     volatile int child_alive;       /* child increments periodically */
-    volatile int emu_exited;        /* emulator thread has left child_main (boot failed, or shut down) */
+    std::atomic<bool> emu_exited{false};
+    std::mutex audio_wait_mutex;    /* serializes shutdown notification with replacing the semaphore on restart */
+    std::optional<dsp56k::SpscSemaphore> audio_wait{std::in_place, 1};
+    std::atomic<int> output_waiting{0}; /* Linux futex word, armed only by the emulator */
+    std::atomic<int> offline_waiting{0}; /* armed only when the offline reader needs more frames */
+
+    void wakeOutput() {
+        if (output_waiting.exchange(0, std::memory_order_acq_rel))
+            syscall(SYS_futex, &output_waiting, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+
+    void wakeOfflineReader() {
+        if (offline_waiting.exchange(0, std::memory_order_acq_rel))
+            syscall(SYS_futex, &offline_waiting, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+
+    void requestShutdown() {
+        const std::lock_guard<std::mutex> lock(audio_wait_mutex);
+        if (!child_shutdown.exchange(true)) {
+            wakeOutput();
+            wakeOfflineReader();
+            audio_wait->notify();
+        }
+    }
 
     /* Status (child writes, parent reads) */
     volatile int initialized;
@@ -640,22 +746,23 @@ struct virus_shm_t {
     volatile uint32_t preset_done_gen;  /* child sets = req_gen after it syncs cc_values */
 
     /* Profiling */
-    volatile int underrun_count;
+    std::atomic<int> underrun_count{0};
     volatile int emu_blocks;
     volatile int render_count;
     volatile int64_t prof_process_us_total;
     volatile int prof_process_max_us;
     volatile float prof_peak_level;
-    volatile int prof_ring_min;
+    volatile int prof_ring_min = AUDIO_RING_SIZE;
     volatile int64_t prof_start_us;
 
     /* Module directory (set before the emulator thread starts) */
     char module_dir[256];
 
     /* DSP clock percent (parent writes, child reads and applies) */
-    volatile int dsp_clock_percent;  /* 0 = auto (100 for A, 45 for B, 35 for C/others) */
+    volatile int dsp_clock_percent;  /* 0 = use the ROM's default (100%) */
     volatile int dsp_clock_applied;  /* last value applied by child */
-    volatile int dsp_cpu_pct;        /* CPU of the gearmulator "DSP" thread(s) as a percent of one core (emulator thread, every ~2 s) */
+    std::atomic<int> dsp_cpu_pct{0};  /* percent of one core used by this instance's DSP */
+    std::atomic<int> emu_cpu_pct{0};
     char rom_model_name[16];         /* "A", "B", "C", etc. */
 
     /* Output gain (parent writes, child reads — applied during resample) */
@@ -691,14 +798,13 @@ struct virus_shm_t {
     /* Actual preset count of the current bank (child writes on bank change).
      * User banks can hold fewer than the global preset_count; the UI/clamps use
      * this so you can't select a nonexistent preset (which silently failed). */
-    volatile int cur_bank_preset_count;
 
     /* A bank/preset the host set before the emulator finished booting (a project restore); applied once the banks are known */
     volatile int boot_bank;
     volatile int boot_preset;
 
-    /* User preset banks and the ROM's bank count: per instance, since there is no process boundary any more */
-    user_bank_t user_banks[VIRUS_MAX_USER_BANKS];
+    /* Browser metadata is per instance. The emulator thread owns the patch data. */
+    user_bank_info_t user_banks[VIRUS_MAX_USER_BANKS];
     int user_bank_count;
     int rom_bank_count;
 };
@@ -710,9 +816,20 @@ struct virus_shm_t {
  * ===================================================================== */
 
 static int shm_ring_available(virus_shm_t *shm) {
-    int avail = shm->ring_write - shm->ring_read;
+    const int read = shm->ring_read.load(std::memory_order_acquire);
+    int avail = shm->ring_write.load(std::memory_order_acquire) - read;
     if (avail < 0) avail += AUDIO_RING_SIZE;
     return avail;
+}
+
+static void write_audio_ring(virus_shm_t *shm, const int16_t *samples, int count) {
+    const int write = shm->ring_write.load(std::memory_order_relaxed);
+    const int first = std::min(count, AUDIO_RING_SIZE - write);
+    memcpy(shm->audio_ring + 2 * write, samples, first * 2 * sizeof(int16_t));
+    if (first != count)
+        memcpy(shm->audio_ring, samples + first * 2, (count - first) * 2 * sizeof(int16_t));
+    shm->ring_write.store((write + count) % AUDIO_RING_SIZE, std::memory_order_release);
+    shm->wakeOfflineReader();
 }
 
 static int shm_ring_free(virus_shm_t *shm) {
@@ -730,37 +847,9 @@ static int midi_fifo_free(virus_shm_t *shm) {
     return MIDI_FIFO_SIZE - 1 - midi_fifo_available(shm);
 }
 
-/* CPU ticks used so far by every thread of this process named "DSP" (gearmulator's emulator threads); called from the emulator thread
- * every ~2 s only, never from the host's calls */
-static long dsp_thread_ticks(void) {
-    long total = 0;
-    DIR *d = opendir("/proc/self/task");
-    if (!d) return 0;
-    while (struct dirent *e = readdir(d)) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        char path[64], line[512];
-        snprintf(path, sizeof path, "/proc/self/task/%s/comm", e->d_name);
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        const bool dsp = fgets(line, sizeof line, f) && strncmp(line, "DSP", 3) == 0;
-        fclose(f);
-        if (!dsp) continue;
-        snprintf(path, sizeof path, "/proc/self/task/%s/stat", e->d_name);
-        f = fopen(path, "r");
-        if (!f) continue;
-        if (fgets(line, sizeof line, f)) {
-            const char *q = strrchr(line, ')');      /* after "(comm)": state is field 3, utime 14, stime 15 */
-            unsigned long ut = 0, st = 0;
-            if (q && sscanf(q + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) == 2) total += (long)(ut + st);
-        }
-        fclose(f);
-    }
-    closedir(d);
-    return total;
-}
-
 /* The emulator thread's own state, for helpers that take no shm argument (one emulator thread per instance). */
 static thread_local virus_shm_t *t_shm = nullptr;
+static thread_local std::vector<std::shared_ptr<const user_bank_presets_t>> t_user_bank_presets;
 
 static void clear_param_overrides(virus_shm_t *shm) {
     if (!shm) return;
@@ -853,8 +942,7 @@ static void shm_refresh_current_preset_name(virus_shm_t *shm) {
              shm->load_error[0] ? (const char*)shm->load_error : "---");
 }
 
-static void midi_fifo_push(virus_shm_t *shm, const uint8_t *msg, int len) {
-    if (len < 1 || len > 8) return;
+static void midi_fifo_push_record(virus_shm_t *shm, const uint8_t *msg, int len) {
     if (midi_fifo_free(shm) < len + 1) return; /* drop if full */
     int wr = shm->midi_write;
     shm->midi_buf[wr] = (uint8_t)len;
@@ -865,6 +953,12 @@ static void midi_fifo_push(virus_shm_t *shm, const uint8_t *msg, int len) {
     }
     __sync_synchronize();   /* publish payload before the index (ARM weak ordering) */
     shm->midi_write = wr;
+    shm->wakeOutput();
+}
+
+static void midi_fifo_push(virus_shm_t *shm, const uint8_t *msg, int len) {
+    if (len < 1 || len > 8) return;
+    midi_fifo_push_record(shm, msg, len);
 }
 
 static void send_param_midi(virus_shm_t *shm, const virus_param_t *p, int value) {
@@ -881,6 +975,7 @@ static void send_param_midi(virus_shm_t *shm, const virus_param_t *p, int value)
     shm->pending_params[idx].value = (uint8_t)value;
     __sync_synchronize();
     shm->pending_params[idx].dirty = 1;
+    shm->wakeOutput();
 }
 
 static int get_param_value(virus_shm_t *shm, const virus_param_t *p) {
@@ -903,8 +998,15 @@ static bool is_param_seen(virus_shm_t *shm, const virus_param_t *p) {
 
 struct virus_instance_t {
     virus_shm_t *shm;
+    uint32_t clockGeneration = 0;        /* host audio thread */
+    int64_t clockFramesRead = 0;        /* engine-rate frames pulled from this ROM's audio ring */
+    int64_t offlineSafeFrame = 0;
+    double offlineBlockFrame = 0;
+    double offlineMidiLead = 0;
+    bool offlineActive = false;
+    bool offlineNotes = false;
     pthread_t emu_thread;               /* the emulator thread (child_main) */
-    volatile int emu_thread_joinable;   /* emu_thread holds an unjoined thread */
+    std::atomic<bool> emu_thread_joinable{false};  /* also read by diagnostics */
     /* Boot AND restart workers all run on boot_thread and are JOINABLE, never
      * detached (start_boot_worker). destroy_instance joins whichever is live:
      * once the host dlclose()s dsp.so it is really unmapped, and a detached
@@ -914,11 +1016,12 @@ struct virus_instance_t {
      * a worker clears it and is still returning through our code, so it is
      * never a substitute for the join. */
     pthread_t boot_thread;
-    volatile int boot_thread_running;
-    volatile int boot_thread_joinable;   /* boot_thread holds an unjoined thread */
-    volatile int destroying;             /* destroy_instance waiting: workers bail out */
-    char *pending_state;
-    int pending_state_valid;
+    std::mutex boot_thread_mutex;
+    std::atomic<bool> boot_thread_running{false};
+    bool boot_thread_joinable;            /* guarded by boot_thread_mutex */
+    std::atomic<bool> destroying{false};
+    std::mutex state_mutex;
+    std::string pending_state;             /* guarded by state_mutex */
 
     /* Bug #14: set after a self-contained state restore (which injects a single
      * into the EditBuffer without a Program Change, leaving current_bank/preset
@@ -932,6 +1035,7 @@ struct virus_instance_t {
 
     /* Favourites: patches saved from any bank, listed as MPC's native programs (vst.json "programs": favourite). Each holds the whole
      * 512-byte single, so it does not depend on the bank it came from. Persisted in <module_dir>/favourites.dat. */
+    std::mutex fav_mutex;
     int fav_count;
     int fav_current;                     /* the favourite last picked */
     volatile long long fav_list_ms;      /* when MPC last asked for a favourite's name (its program menu is open or being re-listed) */
@@ -951,8 +1055,9 @@ struct virus_instance_t {
     uint8_t note_pressure[128];
 
     /* BANKS page: which 30-patch page of the current bank the patch list shows, and which 16-bank page the bank list shows */
-    int patch_page;
-    int bank_page;
+    std::atomic<int> patch_page{0};
+    std::atomic<int> bank_page{0};
+    std::atomic<int> next_midi_bank{-1};
 
     /* The transposed note actually emitted at note-on, indexed by the ORIGINAL
      * (untransposed) note number; -1 = not held. Note-off replays this exact value
@@ -981,7 +1086,6 @@ struct virus_instance_t {
 
 /* Resample ratio: 46875 Hz source → 44100 Hz output */
 static constexpr double RESAMPLE_RATIO = 46875.0 / 44100.0;
-#define RESAMPLE_MAX_OUT (EMU_CHUNK + 4)
 
 typedef struct {
     double phase;          /* fractional read position in source samples */
@@ -1061,11 +1165,11 @@ static void child_send_midi(virusLib::Microcontroller *mc, const uint8_t *msg, i
     mc->sendMIDI(ev);
 }
 
-static bool child_use_mc_preset_map(virusLib::ROMFile *rom) {
+static bool child_use_mc_preset_map(const virusLib::ROMFile *rom) {
     return rom && rom->getModel() == virusLib::DeviceModel::A;
 }
 
-static int child_map_browser_bank_to_mc_bank(virusLib::ROMFile *rom, int bank) {
+static int child_map_browser_bank_to_mc_bank(const virusLib::ROMFile *rom, int bank) {
     if (bank < 0) return bank;
     if (!child_use_mc_preset_map(rom)) return bank;
     /* Virus A MC single-bank table starts with 2 RAM banks, then ROM A..H.
@@ -1074,21 +1178,22 @@ static int child_map_browser_bank_to_mc_bank(virusLib::ROMFile *rom, int bank) {
 }
 
 static bool child_get_single_preset(virusLib::Microcontroller *mc,
-                                    virusLib::ROMFile *rom,
+                                    const virusLib::ROMFile *rom,
                                     int bank,
                                     int preset,
                                     virusLib::ROMFile::TPreset *out) {
     if (!out || bank < 0 || preset < 0) return false;
 
     /* Check user banks (appended after ROM banks) */
-    if (bank >= t_shm->rom_bank_count && t_shm->user_bank_count > 0) {
-        int ub = bank - t_shm->rom_bank_count;
-        if (ub >= 0 && ub < t_shm->user_bank_count &&
-            preset < t_shm->user_banks[ub].preset_count) {
-            *out = t_shm->user_banks[ub].presets[preset];
-            return true;
-        }
-        return false;
+    if (bank >= t_shm->rom_bank_count && !t_user_bank_presets.empty()) {
+        const auto index = static_cast<size_t>(bank - t_shm->rom_bank_count);
+        if (index >= t_user_bank_presets.size()) return false;
+        const auto &presets = *t_user_bank_presets[index];
+        if (static_cast<size_t>(preset) >= presets.size()) return false;
+        const auto &data = presets[preset];
+        const auto tail = std::copy(data.begin(), data.end(), out->begin());
+        std::fill(tail, out->end(), 0);
+        return true;
     }
 
     if (child_use_mc_preset_map(rom) && mc) {
@@ -1103,7 +1208,7 @@ static bool child_get_single_preset(virusLib::Microcontroller *mc,
 }
 
 static bool child_validate_virus_a_bank(virusLib::Microcontroller *mc,
-                                        virusLib::ROMFile *rom,
+                                        const virusLib::ROMFile *rom,
                                         int bank,
                                         int preset_count) {
     if (!child_use_mc_preset_map(rom)) return true;
@@ -1129,24 +1234,25 @@ static bool child_validate_virus_a_bank(virusLib::Microcontroller *mc,
 
 static void child_build_preset_name_cache(virus_shm_t *shm,
                                           virusLib::Microcontroller *mc,
-                                          virusLib::ROMFile *rom);
+                                          const virusLib::ROMFile *rom);
 static void child_update_preset_name(virus_shm_t *shm,
                                      virusLib::Microcontroller *mc,
-                                     virusLib::ROMFile *rom);
+                                     const virusLib::ROMFile *rom);
 static int child_detect_valid_bank_count(virusLib::Microcontroller *mc,
-                                         virusLib::ROMFile *rom,
+                                         const virusLib::ROMFile *rom,
                                          int fallback_bank_count);
 
 /* Populate cc_values / cc_values_b from preset data so the UI
  * reflects the actual preset values after a program change.
  * Preset layout: Page A = bytes 0-127, Page B = bytes 128-255. */
+static int preset_param_offset(const virus_param_t &param) {
+    return param.page * 128 + param.cc;
+}
+
 static void child_sync_params_from_preset(virus_shm_t *shm,
                                           const virusLib::ROMFile::TPreset &single) {
     for (int i = 0; i < NUM_PARAMS; i++) {
-        int offset = g_params[i].page == VIRUS_PAGE_A
-            ? g_params[i].cc
-            : g_params[i].cc + 128;
-        int val = single[offset];
+        int val = single[preset_param_offset(g_params[i])];
         if (val < g_params[i].min_val) val = g_params[i].min_val;
         if (val > g_params[i].max_val) val = g_params[i].max_val;
         if (g_params[i].page == VIRUS_PAGE_A) {
@@ -1164,11 +1270,12 @@ static void child_sync_params_from_preset(virus_shm_t *shm,
  * preventing DSP cycle bursts that cause audio dropouts. */
 /* Drain pending parameter changes from shared memory.
  * Called once per emu loop iteration. Only dirty params are sent. */
-static void child_drain_pending_params(virus_shm_t *shm,
+static bool child_drain_pending_params(virus_shm_t *shm,
                                        virusLib::Microcontroller *mc) {
-    if (!shm || !mc) return;
+    bool changed = false;
     for (int i = 0; i < 256; i++) {
         if (!shm->pending_params[i].dirty) continue;
+        changed = true;
         shm->pending_params[i].dirty = 0;
         __sync_synchronize();
         uint8_t page = 0x70 + (i / 128);  /* PAGE_A=0x70, PAGE_B=0x71 */
@@ -1179,18 +1286,28 @@ static void child_drain_pending_params(virus_shm_t *shm,
             page, 0x00 /* part 0 — DSP expects 0 in single mode */, cc, val, 0xF7
         };
         std::vector<synthLib::SMidiEvent> responses;
-        mc->sendSysex(sysex, responses, synthLib::MidiEventSource::Host);
+        mc->sendSysex(sysex, responses, synthLib::MidiEventSource::Editor);
     }
+    return changed;
 }
 
-/* Actual number of presets in a bank. User banks may hold fewer than the global
- * ROM preset_count. Emulator-thread side: reads t_shm->user_banks. */
-static int bank_preset_count(virus_shm_t *shm, int bank) {
-    if (bank >= t_shm->rom_bank_count && t_shm->user_bank_count > 0) {
-        int ub = bank - t_shm->rom_bank_count;
-        if (ub >= 0 && ub < t_shm->user_bank_count) return t_shm->user_banks[ub].preset_count;
-    }
-    return shm ? shm->preset_count : 0;
+/* User banks may hold fewer presets than a ROM bank. */
+static int bank_preset_count(const virus_shm_t *shm, int bank) {
+    if (bank < 0 || bank >= shm->bank_count) return 0;
+    const int rom_banks = shm->rom_bank_count;
+    if (bank < rom_banks) return shm->preset_count;
+    const int user_bank = bank - rom_banks;
+    return user_bank < shm->user_bank_count ? shm->user_banks[user_bank].preset_count : 0;
+}
+
+static void update_bank_name(virus_shm_t *shm, int bank) {
+    const int rom_banks = shm->rom_bank_count;
+    if (bank < rom_banks)
+        snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "Bank %c", 'A' + bank);
+    else if (bank - rom_banks < shm->user_bank_count)
+        snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "%s", shm->user_banks[bank - rom_banks].name);
+    else
+        snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "Bank %d", bank + 1);
 }
 
 /* Self-contained single I/O (state portability). Parent stages a raw single to
@@ -1200,7 +1317,9 @@ static int bank_preset_count(virus_shm_t *shm, int bank) {
  * sound including live param edits. */
 static void child_handle_single_io(virus_shm_t *shm,
                                     virusLib::Microcontroller *mc,
-                                    virusLib::ROMFile *rom) {
+                                    const virusLib::ROMFile *rom,
+                                    int& refresh_ctr,
+                                    bool refresh_now) {
     if (!shm || !mc) return;
 
     /* Inject: write a staged single straight into the EditBuffer. */
@@ -1208,7 +1327,7 @@ static void child_handle_single_io(virus_shm_t *shm,
         uint32_t req = shm->pending_single_req_gen;
         virusLib::ROMFile::TPreset single{};
         for (int i = 0; i < 512; i++) single[i] = shm->pending_single[i];
-        mc->writeSingle(virusLib::BankNumber::EditBuffer, virusLib::SINGLE, single);
+        mc->loadMpcSingle(single);
         child_sync_params_from_preset(shm, single);
         for (int i = 0; i < 512; i++) shm->current_single[i] = single[i];
         __sync_synchronize();   /* publish the 512 bytes before the valid flag */
@@ -1228,8 +1347,7 @@ static void child_handle_single_io(virus_shm_t *shm,
      * m_hdi08.exec() and could permanently latch the preset-receive confirmation,
      * stalling all subsequent preset loads (stuck patch; direct param edits still
      * work). peekSingleEditBuffer() only copies the cached buffer under the mutex. */
-    static int refresh_ctr = 0;
-    if (++refresh_ctr >= 8 && shm->current_single_valid) {
+    if (shm->current_single_valid && (refresh_now || ++refresh_ctr >= 8)) {
         /* Only refresh an ALREADY-loaded patch (capture live param edits). Do NOT let
          * the passive refresh set current_single_valid from scratch: at boot the child
          * loads the default preset, and a refresh that flipped valid=1 would let an
@@ -1244,9 +1362,9 @@ static void child_handle_single_io(virus_shm_t *shm,
     }
 }
 
-static void child_process_midi_fifo(virus_shm_t *shm,
+static bool child_process_midi_fifo(virus_shm_t *shm,
                                     virusLib::Microcontroller *mc,
-                                    virusLib::ROMFile *rom,
+                                    const virusLib::ROMFile *rom,
                                     int max_msgs = 2) {
     int processed = 0;
     while (midi_fifo_available(shm) > 0 && processed < max_msgs) {
@@ -1254,8 +1372,9 @@ static void child_process_midi_fifo(virus_shm_t *shm,
         int rd = shm->midi_read;
         int len = shm->midi_buf[rd];
         rd = (rd + 1) % MIDI_FIFO_SIZE;
-        if (len < 1 || len > 8 || midi_fifo_available(shm) < len + 1) break;
-        uint8_t msg[8];
+        const bool restore_reference = len == REFERENCE_PRESET_SIZE;
+        if (len < 1 || (len > 8 && !restore_reference) || midi_fifo_available(shm) < len + 1) break;
+        uint8_t msg[REFERENCE_PRESET_SIZE];
         for (int i = 0; i < len; i++) {
             msg[i] = shm->midi_buf[rd];
             rd = (rd + 1) % MIDI_FIFO_SIZE;
@@ -1278,46 +1397,51 @@ static void child_process_midi_fifo(virus_shm_t *shm,
             shm->cc_seen_b[msg[1] & 0x7F] = 1;
         }
 
-        int bank = shm->current_bank;
-        int preset = shm->current_preset;
-        const int change_mask = apply_program_selection_midi(msg, len, shm->bank_count, shm->preset_count, &bank, &preset);
-        if (change_mask != PROGRAM_SELECTION_NONE) {
-            shm->current_bank = bank;
-            /* Bound the preset to the bank's ACTUAL count — user banks can hold
-             * fewer than the global preset_count, and an out-of-range index was
-             * silently failing to load (leaving the old sound stuck). */
-            int pc_in_bank = bank_preset_count(shm, bank);
-            if (pc_in_bank > 0 && preset >= pc_in_bank) preset = pc_in_bank - 1;
-            shm->current_preset = preset;
-            shm->cur_bank_preset_count = pc_in_bank;
-            if ((change_mask & PROGRAM_SELECTION_BANK_CHANGED) != 0) {
-                if (bank < shm->rom_bank_count)
-                    snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "Bank %c", 'A' + bank);
-                else if (bank - shm->rom_bank_count < shm->user_bank_count)
-                    snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "%s", shm->user_banks[bank - shm->rom_bank_count].name);
-                else
-                    snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "Bank %d", bank + 1);
+        const bool is_program_change = status == 0xC0 && len >= 2;
+        if (is_program_change) {
+            int bank = len == 3 ? msg[2] : shm->current_bank;
+            int preset = msg[1];
+            if (restore_reference) {
+                const uint8_t bank_select[] = {0xB0, 32, msg[2]};
+                apply_program_selection_midi(bank_select, sizeof bank_select, shm->bank_count,
+                                             shm->preset_count, &bank, &preset);
+                const int count = bank_preset_count(shm, bank);
+                if (count > 0) preset = std::min(preset, count - 1);
             }
+            if (preset >= bank_preset_count(shm, bank)) {
+                shm->preset_done_gen = shm->preset_req_gen;
+                ++processed;
+                continue;
+            }
+            shm->current_bank = bank;
+            shm->current_preset = preset;
+            update_bank_name(shm, bank);
         }
-
-        const bool is_bank_select = (status == 0xB0 && len >= 3 && (msg[1] == 0 || msg[1] == 32));
-        const bool is_program_change = (status == 0xC0 && len >= 2);
 
         if (is_program_change) {
             /* Load from the same source we use for the browser cache so names
              * and audible patch content stay in lockstep. */
+            const auto presetStart = shm->perfTrace ? now_us() : 0;
             virusLib::ROMFile::TPreset single{};
             bool loaded = child_get_single_preset(mc, rom, shm->current_bank, shm->current_preset, &single);
             if (!loaded && shm->current_preset != 0) {
                 /* Don't silently leave the old patch stuck: fall back to preset
                  * 0 of this bank so a Program Change always lands somewhere. */
                 vlog("[child] preset %d not found in bank %d (count %d); falling back to 0",
-                     shm->current_preset, shm->current_bank, shm->cur_bank_preset_count);
+                     shm->current_preset, shm->current_bank, bank_preset_count(shm, shm->current_bank));
                 shm->current_preset = 0;
                 loaded = child_get_single_preset(mc, rom, shm->current_bank, 0, &single);
             }
             if (loaded) {
-                mc->writeSingle(virusLib::BankNumber::EditBuffer, virusLib::SINGLE, single);
+                /* Commit a referenced state as one patch so the preset's defaults
+                 * cannot overwrite the saved edits in either the DSP or the host. */
+                if (restore_reference) {
+                    for (int i = 0; i < NUM_PARAMS; ++i) {
+                        const uint8_t saved = msg[REFERENCE_PRESET_HEADER_SIZE + i];
+                        if (saved != PARAM_NOT_SAVED) single[preset_param_offset(g_params[i])] = saved;
+                    }
+                }
+                mc->loadMpcSingle(single);
                 child_sync_params_from_preset(shm, single);
                 for (int i = 0; i < 512; i++) shm->current_single[i] = single[i];
                 __sync_synchronize();   /* publish the 512 bytes before the valid flag */
@@ -1331,30 +1455,21 @@ static void child_process_midi_fifo(virus_shm_t *shm,
              * block until cc_values reflect the new patch (see get_param). */
             __sync_synchronize();
             shm->preset_done_gen = shm->preset_req_gen;
-            processed++;
-            continue;
-        }
-
-        if (is_bank_select) {
-            /* Bank select is pending until Program Change commit. */
-            if ((change_mask & PROGRAM_SELECTION_BANK_CHANGED) != 0)
-                child_update_preset_name(shm, mc, rom);
+            if (shm->perfTrace)
+                shm->perfTrace->emulator({presetStart, osirus::PerformanceTrace::Preset, shm->current_bank,
+                                          shm->current_preset, static_cast<int>(now_us() - presetStart), loaded});
             processed++;
             continue;
         }
 
         child_send_midi(mc, msg, len);
-
-        if ((change_mask & (PROGRAM_SELECTION_BANK_CHANGED | PROGRAM_SELECTION_PRESET_CHANGED)) != 0) {
-            child_update_preset_name(shm, mc, rom);
-        }
-
         processed++;
     }
+    return processed != 0;
 }
 
 static int child_detect_valid_bank_count(virusLib::Microcontroller *mc,
-                                         virusLib::ROMFile *rom,
+                                         const virusLib::ROMFile *rom,
                                          int fallback_bank_count) {
     if (!rom) return fallback_bank_count > 0 ? fallback_bank_count : 1;
 
@@ -1380,7 +1495,7 @@ static int child_detect_valid_bank_count(virusLib::Microcontroller *mc,
 
 static void child_build_preset_name_cache(virus_shm_t *shm,
                                           virusLib::Microcontroller *mc,
-                                          virusLib::ROMFile *rom) {
+                                          const virusLib::ROMFile *rom) {
     if (!shm) return;
     shm->preset_name_cache_ready = 0;
     memset((void*)shm->preset_name_cache, 0, sizeof(shm->preset_name_cache));
@@ -1410,7 +1525,7 @@ static void child_build_preset_name_cache(virus_shm_t *shm,
 
 static void child_update_preset_name(virus_shm_t *shm,
                                      virusLib::Microcontroller *mc,
-                                     virusLib::ROMFile *rom) {
+                                     const virusLib::ROMFile *rom) {
     const char *cached = shm_lookup_preset_name(shm, shm->current_bank, shm->current_preset);
     if (cached) {
         snprintf((char*)shm->preset_name, sizeof(shm->preset_name), "%s", cached);
@@ -1425,75 +1540,77 @@ static void child_update_preset_name(virus_shm_t *shm,
         snprintf((char*)shm->preset_name, sizeof(shm->preset_name), "---");
 }
 
-/* Load user preset banks from .mid or .syx SysEx dump files in banks/ directory. */
-static int child_load_user_banks(const char *banks_dir) {
-    t_shm->user_bank_count = 0;
+static std::optional<user_bank_presets_t> read_user_bank(const std::string& path) {
+    /* DUMP_SINGLE contains 256 preset bytes at offset 9 in a message of at least 267 bytes. */
+    constexpr uint8_t virus_header[] = {0xf0, 0x00, 0x20, 0x33, 0x01};
+    std::array<user_preset_t, VIRUS_MAX_PRESETS_PER_BANK> patches;
+    int count = 0;
+    if (!synthLib::MidiToSysex::visitSysexFile(path, 267, [&](const synthLib::SysexBuffer &msg) {
+        if (t_shm->child_shutdown) return false;
+        if (msg.size() < 267 || msg[6] != virusLib::DUMP_SINGLE ||
+            !std::equal(std::begin(virus_header), std::end(virus_header), msg.begin())) return true;
+        auto &patch = patches[count++];
+        std::copy_n(msg.data() + 9, patch.size(), patch.begin());
+        return count < VIRUS_MAX_PRESETS_PER_BANK;
+    })) {
+        vlog("[child] failed to read sysex from: %s", path.c_str());
+        return {};
+    }
+    return user_bank_presets_t(patches.begin(), patches.begin() + count);
+}
 
+/* Load user preset banks from .mid or .syx SysEx dump files in banks/ directory. */
+static void child_load_user_banks(const char *banks_dir) {
     DIR *dir = opendir(banks_dir);
     if (!dir) {
         vlog("[child] no banks/ directory at %s", banks_dir);
-        return 0;
+        return;
     }
 
     closedir(dir);
     /* banks/ and its sub-folders (two levels): a bank in a sub-folder is named "<folder>/<file>" and the list sorts by that path, so a folder's banks stay together */
     std::vector<std::string> mid_files;
     std::function<void(const std::string &, int)> scan = [&](const std::string &d, int depth) {
-        DIR *dd = opendir(d.c_str());
+        const std::unique_ptr<DIR, decltype(&closedir)> dd(opendir(d.c_str()), closedir);
         if (!dd) return;
         struct dirent *ent;
-        while ((ent = readdir(dd)) != nullptr) {
+        while (!t_shm->child_shutdown && (ent = readdir(dd.get())) != nullptr) {
             const char *name = ent->d_name;
             if (name[0] == '.') continue;
             const std::string full = d + "/" + name;
             struct stat st;
             if (stat(full.c_str(), &st) != 0) continue;
             if (S_ISDIR(st.st_mode)) { if (depth < 2) scan(full, depth + 1); continue; }
+            if (!S_ISREG(st.st_mode)) continue;
             size_t len = strlen(name);
             if (len < 5) continue;
             if (strcasecmp(name + len - 4, ".mid") != 0 && strcasecmp(name + len - 4, ".syx") != 0) continue;   /* a .syx is raw SysEx: the extractor takes it as it is */
             mid_files.push_back(full);
         }
-        closedir(dd);
     };
     scan(banks_dir, 0);
 
     std::sort(mid_files.begin(), mid_files.end());
 
     for (const auto &path : mid_files) {
+        if (t_shm->child_shutdown) return;
         if (t_shm->user_bank_count >= VIRUS_MAX_USER_BANKS || t_shm->rom_bank_count + t_shm->user_bank_count >= VIRUS_MAX_BANKS) {
             vlog("[child] bank limit (%d) reached: %s and later files not loaded", VIRUS_MAX_BANKS, path.c_str());
             break;
         }
 
-        /* Extract individual SysEx messages from .mid file.
-         * Each is a DUMP_SINGLE: F0 00 20 33 01 <dev> 10 <bank> <prog> <256 bytes> <chk> F7
-         * Total 267 bytes per message, preset data at offset 9. */
-        synthLib::SysexBufferList sysex_msgs;
-        if (!synthLib::MidiToSysex::extractSysexFromFile(sysex_msgs, path)) {
-            vlog("[child] failed to extract sysex from: %s", path.c_str());
-            continue;
-        }
-
-        user_bank_t *ub = &t_shm->user_banks[t_shm->user_bank_count];
-        memset(ub, 0, sizeof(user_bank_t));
-        ub->preset_count = 0;
-
-        for (const auto &msg : sysex_msgs) {
-            if (ub->preset_count >= VIRUS_MAX_PRESETS_PER_BANK) break;
-            /* Validate: must be DUMP_SINGLE (cmd 0x10) and have 256 bytes of preset data */
-            if (msg.size() < 267) continue;
-            if (msg[0] != 0xF0 || msg[6] != 0x10) continue;
-
-            memcpy(ub->presets[ub->preset_count].data(), &msg[9], 256);
-            ub->preset_count++;
-        }
-
-        if (ub->preset_count == 0) {
+        auto presets = g_bank_cache.load(path, [&] { return file_stamp(path); },
+                                         [&] { return read_user_bank(path); },
+                                         [] { return bool(t_shm->child_shutdown); });
+        if (t_shm->child_shutdown) return;
+        if (!presets) continue;
+        if (presets->empty()) {
             vlog("[child] no valid presets in: %s", path.c_str());
             continue;
         }
-
+        auto *ub = &t_shm->user_banks[t_shm->user_bank_count];
+        ub->preset_count = static_cast<int>(presets->size());
+        t_user_bank_presets.push_back(std::move(presets));
         const char *fname = path.c_str() + strlen(banks_dir);   /* "<file>" or "<folder>/<file>" */
         while (*fname == '/') fname++;
         size_t name_len = strlen(fname);
@@ -1508,7 +1625,6 @@ static int child_load_user_banks(const char *banks_dir) {
     }
 
     vlog("[child] loaded %d user bank(s)", t_shm->user_bank_count);
-    return t_shm->user_bank_count;
 }
 
 /*
@@ -1519,10 +1635,7 @@ static int child_load_user_banks(const char *banks_dir) {
 #define VIRUS_EMU_NICE (-5)
 
 static void tune_emu_thread(void) {
-    /* Gen2 big.LITTLE (Live III: A55 0-3, A76 4-7): the fast cores minus MPC's "Audio Processing" core; ~3x less CPU than
-     * wandering onto the A55s (measured 2026-11-03, mpc-vst-plugins docs/EMULATOR_PORTS.md). No-op on same-speed CPUs.
-     * Set before gearmulator starts the DSP thread, which inherits it. */
-    if (fastcores::pin_this_thread()) vlog("[emu] pinned to the fast cores");
+    pthread_setname_np(pthread_self(), "Osirus emu");
     int nice_val = VIRUS_EMU_NICE;
     if (const char *e = getenv("OSIRUS_NICE")) nice_val = atoi(e);
     if (nice_val == 0) return;
@@ -1531,19 +1644,54 @@ static void tune_emu_thread(void) {
     vlog("[emu] nice %d on tid %d rc=%d%s%s", nice_val, (int)tid, rc, rc ? " " : "", rc ? strerror(errno) : "");
 }
 
-static void child_main_impl(virus_shm_t *shm) {
-    t_shm = shm;
-    tune_emu_thread();
+static std::optional<FileSet> rom_catalog_stamp(const std::string& directory, const std::atomic<bool>& shutdown) {
+    if (shutdown) return {};
+    const auto root = file_stamp(directory, true);
+    if (!root) return {};
+    std::vector<std::string> files;
+    baseLib::filesystem::getDirectoryEntries(files, directory);
+    std::sort(files.begin(), files.end());
+    FileSet stamps{{directory, *root}};
+    for (const auto& file : files) {
+        if (shutdown) return {};
+        if (!baseLib::filesystem::hasExtension(file, ".bin") &&
+            !baseLib::filesystem::hasExtension(file, ".mid")) continue;
+        if (auto stamp = file_stamp(file))
+            stamps.emplace_back(file, *stamp);
+    }
+    return stamps;
+}
 
+static std::optional<FileSet> rom_stamp(const virusLib::ROMLoader::CatalogEntry& entry) {
+    const auto main = file_stamp(entry.filename);
+    if (!main) return {};
+    FileSet stamps{{entry.filename, *main}};
+    if (!entry.presetsFilename.empty()) {
+        const auto presets = file_stamp(entry.presetsFilename);
+        if (!presets) return {};
+        stamps.emplace_back(entry.presetsFilename, *presets);
+    }
+    return stamps;
+}
 
-    vlog("[child] started");
-
-    /* 1. Load ROM */
+static std::shared_ptr<const virusLib::ROMFile> child_load_rom(
+    virus_shm_t *shm, std::shared_ptr<const RomCatalog>& catalog) {
     snprintf((char*)shm->loading_status, sizeof(shm->loading_status), "Loading ROM...");
     char roms_dir[512];
     snprintf(roms_dir, sizeof(roms_dir), "%s/roms", shm->module_dir);
-    auto roms = virusLib::ROMLoader::findROMs(std::string(roms_dir));
-    if (roms.empty()) {
+    const auto cancelled = [&] { return shm->child_shutdown.load(); };
+    catalog = g_rom_catalog.load(roms_dir, [&] { return rom_catalog_stamp(roms_dir, shm->child_shutdown); },
+        [&]() -> std::optional<RomCatalog> {
+            auto roms = virusLib::ROMLoader::catalog(roms_dir, virusLib::DeviceModel::ABC, cancelled);
+            if (cancelled()) return {};
+            /* Sort ROMs by model (A=0, B=1, C=2, ...) so enum goes A → B → C. */
+            std::sort(roms.begin(), roms.end(), [](const auto &a, const auto &b) {
+                return static_cast<int>(a.model) < static_cast<int>(b.model);
+            });
+            return roms;
+        }, cancelled);
+    if (cancelled()) return nullptr;
+    if (!catalog || catalog->empty()) {
         int nfiles = -1;
         if (DIR *d = opendir(roms_dir)) {
             nfiles = 0;
@@ -1561,21 +1709,16 @@ static void child_main_impl(virus_shm_t *shm) {
                      "No Virus ROM: %d file(s) in %s, none recognised.", nfiles, roms_dir);
         shm->initialized = 1; shm->loading_complete = 1;
         vlog("[child] no ROM found, exiting");
-        return;
+        return nullptr;
     }
 
-    /* Sort ROMs by model (A=0, B=1, C=2, ...) so enum goes A → B → C */
-    std::sort(roms.begin(), roms.end(), [](const virusLib::ROMFile &a, const virusLib::ROMFile &b) {
-        return static_cast<int>(a.getModel()) < static_cast<int>(b.getModel());
-    });
-
     /* Enumerate all ROMs for the UI */
+    const auto& roms = *catalog;
     shm->rom_count = (int)roms.size();
     if (shm->rom_count > 8) shm->rom_count = 8;
     for (int i = 0; i < shm->rom_count; i++) {
-        virusLib::ROMFile tmp{roms[i]};
         snprintf(shm->rom_names[i], sizeof(shm->rom_names[i]), "Virus %s",
-                 tmp.getModelName().c_str());
+                 virusLib::getModelName(roms[i].model).c_str());
         vlog("[child] ROM[%d]: %s", i, shm->rom_names[i]);
     }
 
@@ -1583,9 +1726,37 @@ static void child_main_impl(virus_shm_t *shm) {
     int idx = shm->rom_index;
     if (idx < 0 || idx >= shm->rom_count) idx = 0;
     shm->rom_active = idx;
-    virusLib::ROMFile *rom = new virusLib::ROMFile(std::move(roms[idx]));
+    const auto& entry = roms[idx];
+    auto rom = g_rom_cache.load(entry.filename, [&] { return rom_stamp(entry); },
+        [&]() -> std::optional<virusLib::ROMFile> {
+            auto selected = virusLib::ROMLoader::loadROM(entry);
+            if (!selected.isValid()) return {};
+            return selected;
+        }, cancelled);
+    if (cancelled()) return nullptr;
+    if (!rom) {
+        snprintf((char*)shm->load_error, sizeof(shm->load_error), "Selected Virus ROM could not be reopened.");
+        shm->initialized = 1; shm->loading_complete = 1;
+        vlog("[child] could not reopen ROM %s", roms[idx].filename.c_str());
+        return nullptr;
+    }
     vlog("[child] ROM loaded: %s model=%s (index %d/%d)",
          rom->getFilename().c_str(), rom->getModelName().c_str(), idx, shm->rom_count);
+    return rom;
+}
+
+static void child_main_impl(virus_shm_t *shm) {
+    if (shm->child_shutdown) return;
+    t_shm = shm;
+    fastcores::Placement placement(liveReserve == 1152);
+    tune_emu_thread();
+    vlog("[child] started");
+
+    /* 1. Load ROM */
+    std::shared_ptr<const RomCatalog> catalog;
+    const auto selected_rom = child_load_rom(shm, catalog);
+    if (!selected_rom || shm->child_shutdown) return;
+    auto *rom = selected_rom.get();
 
     /* 2. Create DSP instances */
     snprintf((char*)shm->loading_status, sizeof(shm->loading_status), "Creating DSP...");
@@ -1594,54 +1765,99 @@ static void child_main_impl(virus_shm_t *shm) {
     virusLib::DspSingle *dsp2 = nullptr;
     try {
         virusLib::Device::createDspInstances(dsp1, dsp2, *rom, DEVICE_RATE);
-    } catch (const std::exception& e) {
-        snprintf((char*)shm->load_error, sizeof(shm->load_error), "DSP creation failed: %s", e.what());
-        shm->initialized = 1; shm->loading_complete = 1;
-        vlog("[child] DSP creation failed: %s", e.what());
-        delete rom;
-        return;
+    } catch (...) {
+        delete dsp1;
+        throw;
     }
+    const std::unique_ptr<virusLib::DspSingle> dsp_owner(dsp1);
+#if defined(__aarch64__)
+    // Code generation runs on the DSP thread. On the One G2 the optimizer
+    // stalls cold note playback, even when steady-state CPU has headroom.
+    auto jitConfig = dsp1->getJIT().getConfig();
+    jitConfig.enableOptimizer = false;
+    dsp1->getJIT().setConfig(jitConfig);
+#endif
     vlog("[child] createDspInstances OK");
 
     /* 3. Create Microcontroller */
     vlog("[child] creating Microcontroller...");
-    virusLib::Microcontroller *mc = new virusLib::Microcontroller(*dsp1, *rom, false);
+    const auto controller = std::make_unique<virusLib::Microcontroller>(*dsp1, *rom, false);
+    auto* mc = controller.get();
 
     /* 4. Set up semaphore and audio callback */
-    dsp56k::SpscSemaphore audio_sem(1);
-    std::atomic<int32_t> notify_timeout{0};
-    std::atomic<uint32_t> callback_count{0};
+    auto& audio_sem = *shm->audio_wait;
+    int notify_timeout = 0;
+    shm->clockGeneration.fetch_add(1, std::memory_order_relaxed);
+    shm->transportGeneration.fetch_add(1, std::memory_order_relaxed);
+    int64_t callback_count = 0;
+    std::vector<synthLib::SMidiEvent> midiOut;
     std::atomic<bool> sem_active{false};
 
     auto& audio = dsp1->getAudio();
+    struct DspShutdown {
+        virus_shm_t* shm;
+        virusLib::DspSingle* primary;
+        virusLib::DspSingle* secondary;
+        ~DspShutdown() {
+            shm->requestShutdown();
+            primary->stopDSPThread();
+            if (secondary) secondary->stopDSPThread();
+        }
+    };
+    const DspShutdown shutdown{shm, dsp1, dsp2};
     audio.setCallback([&](dsp56k::Audio* a) {
-        mc->getMidiQueue(0).onAudioWritten();
-        uint32_t count = callback_count.fetch_add(1) + 1;
-        if ((count & 0x3) == 0) {
-            std::vector<synthLib::SMidiEvent> midiOut;
+        if (shm->child_shutdown) return;
+        auto& midi = mc->getMidiQueue(0);
+        midi.onAudioWritten();
+        ++callback_count;
+        const bool offline = shm->offlineUntil.load(std::memory_order_relaxed) >= 0;
+        const bool service = (callback_count & 0x3) == 0;
+        if (service || offline) {
+            shm->midiClock.dispatch(shm->transportGeneration.load(std::memory_order_acquire), callback_count,
+                                   [&](const osirus::MpcMidiClock::Event& event) {
+                midi.sendMidiToDSP(event.status, event.songPosition & 0x7f, event.songPosition >> 7);
+            });
+        }
+        if (offline) {
+            shm->offlineMidi.dispatch(callback_count, [&](int64_t frame, uint8_t status, uint8_t b, uint8_t c) {
+                if (frame < callback_count)
+                    shm->offlineMidiLate.fetch_add(1, std::memory_order_relaxed);
+                midi.sendMidiToDSP(status, b, c);
+            });
+        }
+        if (service) {
             mc->readMidiOut(midiOut);
             mc->process();
+            midiOut.clear();
         }
-        if (sem_active.load(std::memory_order_relaxed)) {
-            const auto avail = a->getAudioOutputs().size();
-            int32_t timeout = notify_timeout.load();
-            timeout--;
-            if (timeout <= 0 && avail >= (EMU_CHUNK - 4)) {
-                timeout = (EMU_CHUNK - 4);
-                audio_sem.notify();
-            }
-            notify_timeout.store(timeout);
+        if (sem_active.load(std::memory_order_relaxed) &&
+            (notify_timeout == 0 || --notify_timeout == 0) &&
+            a->getAudioOutputs().size() >= (EMU_CHUNK - 4)) {
+            notify_timeout = EMU_CHUNK - 4;
+            audio_sem.notify();
         }
-    }, 0);
+    });
 
     /* 5. Boot DSPs */
     snprintf((char*)shm->loading_status, sizeof(shm->loading_status), "Booting DSP...");
     vlog("[child] bootDSPs...");
-    virusLib::Device::bootDSPs(dsp1, dsp2, *rom, false);
+    virusLib::Device::bootDSPs(dsp1, dsp2, *rom, false, &shm->child_shutdown);
+    if (shm->child_shutdown) return;
+    // Keep the worker's statistics available without writing to the host's
+    // shared console from a DSP thread. Set the flags on their owning thread.
+    for (auto* dsp : {dsp1, dsp2}) {
+        if (!dsp) continue;
+        auto* worker = dsp->getDSPThread();
+        dsp->runOnDspThread([worker] {
+            worker->setLogToDebug(false);
+            worker->setLogToStdout(false);
+        });
+    }
     vlog("[child] bootDSPs OK");
-    /* Gen2: each thread on a core of its own. Sharing the fast-core mask, the emulator thread often waited on the DSP thread's
-     * core (in MPC 2026-11-03: emulator thread 9% -> <2% of a core once separate). No-op on same-speed CPUs. */
-    if (fastcores::pin_named("DSP", 0)) { fastcores::pin_this_to(2); vlog("[emu] DSP and emulator threads on separate fast cores"); }
+    const auto dsp_handle = dsp1->getDSPThread()->nativeHandle();
+    placement.assign(dsp_handle);
+    clockid_t dsp_clock;
+    const bool have_dsp_clock = pthread_getcpuclockid(dsp_handle, &dsp_clock) == 0;
 
     /* 6. Boot drain */
     {
@@ -1653,13 +1869,15 @@ static void child_main_impl(virus_shm_t *shm) {
 
         int retries = 0;
         if (rom->getModel() == virusLib::DeviceModel::A) {
-            for (int i = 0; i < 32; i++)
+            for (int i = 0; i < 32; i++) {
+                if (shm->child_shutdown) return;
                 dsp1->processAudio(inputs, outputs, BOOT_CHUNK, 0);
+            }
             dsp1->disableESSI1();
             retries = 32;
         } else {
             while (!mc->dspHasBooted() && retries < 512) {
-                if (shm->child_shutdown) goto cleanup;
+                if (shm->child_shutdown) return;
                 dsp1->processAudio(inputs, outputs, BOOT_CHUNK, 0);
                 retries++;
             }
@@ -1667,6 +1885,8 @@ static void child_main_impl(virus_shm_t *shm) {
         vlog("[child] boot drain: %d cycles (%d frames)", retries, retries * BOOT_CHUNK);
 
         /* 7. Initialize */
+        if (shm->child_shutdown) return;
+        mc->enableHdi08FlowControl();
         mc->sendInitControlCommands(127);
         for (int i = 0; i < 8; i++)
             dsp1->processAudio(inputs, outputs, BOOT_CHUNK, 0);
@@ -1711,13 +1931,16 @@ static void child_main_impl(virus_shm_t *shm) {
         mc, rom, (int)virusLib::ROMFile::getRomBankCount(rom->getModel()));
     shm->rom_bank_count = shm->bank_count;
     shm->preset_count = rom->getPresetsPerBank();
-    shm->cur_bank_preset_count = shm->preset_count;  /* updated per bank on change */
 
     /* 8b. Load user preset banks from banks/ directory */
     {
         char banks_dir[512];
         snprintf(banks_dir, sizeof(banks_dir), "%s/banks", shm->module_dir);
-        child_load_user_banks(banks_dir);
+        try {
+            child_load_user_banks(banks_dir);
+        } catch (const std::bad_alloc &) {
+            vlog("[child] not enough memory to finish loading user banks");
+        }
         if (shm->user_bank_count > 0) {
             shm->bank_count = shm->rom_bank_count + shm->user_bank_count;
             vlog("[child] total banks: %d ROM + %d user = %d",
@@ -1728,14 +1951,12 @@ static void child_main_impl(virus_shm_t *shm) {
     {   /* start on the bank/preset the host asked for while booting, when the ROM has it */
         int bb = shm->boot_bank, bp = shm->boot_preset;
         if (bb < 0 || bb >= shm->bank_count) { bb = 0; bp = 0; }
-        if (bp < 0 || bp >= shm->preset_count) bp = 0;
+        if (bp < 0 || bp >= bank_preset_count(shm, bb)) bp = 0;
         shm->current_bank = bb;
         shm->current_preset = bp;
-        if (bb < shm->rom_bank_count)
-            snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "Bank %c", 'A' + bb);
-        else
-            snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "%s", shm->user_banks[bb - shm->rom_bank_count].name);
+        update_bank_name(shm, bb);
     }
+    if (shm->child_shutdown) return;
     child_build_preset_name_cache(shm, mc, rom);
     child_update_preset_name(shm, mc, rom);
 
@@ -1748,7 +1969,7 @@ static void child_main_impl(virus_shm_t *shm) {
         }
     }
 
-    /* 9. Pre-fill ring buffer */
+    /* 9. Warm up the DSP, keeping only the last few blocks for the host. */
     snprintf((char*)shm->loading_status, sizeof(shm->loading_status), "Warming up...");
     {
         float wl[EMU_CHUNK], wr_buf[EMU_CHUNK];
@@ -1756,30 +1977,33 @@ static void child_main_impl(virus_shm_t *shm) {
         synthLib::TAudioOutputs outputs = {};
         outputs[0] = wl; outputs[1] = wr_buf;
 
-        for (int fill = 0; fill < 64 && shm_ring_free(shm) >= EMU_CHUNK; fill++) {
+        constexpr int warmup_blocks = 64;
+        constexpr int prefill_blocks = liveReserve / EMU_CHUNK;
+        for (int fill = 0; fill < warmup_blocks; fill++) {
+            if (shm->child_shutdown) return;
             dsp1->processAudio(inputs, outputs, EMU_CHUNK, 0);
-            int wr = shm->ring_write;
+            if (fill < warmup_blocks - prefill_blocks) continue;
+            int16_t pcm[2 * EMU_CHUNK];
             for (int i = 0; i < EMU_CHUNK; i++) {
                 int32_t l = (int32_t)(wl[i] * 32767.0f);
                 int32_t r = (int32_t)(wr_buf[i] * 32767.0f);
                 if (l > 32767) l = 32767; if (l < -32768) l = -32768;
                 if (r > 32767) r = 32767; if (r < -32768) r = -32768;
-                shm->audio_ring[wr * 2 + 0] = (int16_t)l;
-                shm->audio_ring[wr * 2 + 1] = (int16_t)r;
-                wr = (wr + 1) % AUDIO_RING_SIZE;
+                pcm[i * 2 + 0] = (int16_t)l;
+                pcm[i * 2 + 1] = (int16_t)r;
             }
-            shm->ring_write = wr;
+            write_audio_ring(shm, pcm, EMU_CHUNK);
         }
     }
     vlog("[child] pre-filled %d frames", shm_ring_available(shm));
+    shm->firstResampledDspFrame.store(audio.getAudioOutputs().readCount(), std::memory_order_relaxed);
 
     /* 10. Signal ready and enter emu loop */
     shm->initialized = 1;
     shm->loading_complete = 1;
     __sync_synchronize();   /* publish prefilled ring + init before child_ready (acquire on the parent) */
     shm->child_ready = 1;
-    sem_active.store(true);
-    notify_timeout.store(0);
+    sem_active.store(true, std::memory_order_relaxed);
     snprintf((char*)shm->loading_status, sizeof(shm->loading_status),
              "Ready: %d banks of %d", shm->bank_count, shm->preset_count);
     memset((void*)shm->pending_params, 0, sizeof(shm->pending_params));
@@ -1788,24 +2012,49 @@ static void child_main_impl(virus_shm_t *shm) {
     /* === Emu loop (runs until shutdown) === */
     {
         shm->prof_start_us = now_us();
+        int64_t last_sample_us = shm->prof_start_us;
+        int64_t last_dsp_us = have_dsp_clock ? now_us(dsp_clock) : 0;
+        int64_t last_emu_us = now_us(CLOCK_THREAD_CPUTIME_ID);
         float proc_l[EMU_CHUNK], proc_r[EMU_CHUNK];
         resamp_state_t rs; memset(&rs, 0, sizeof(rs));
+        int refresh_ctr = 0;
+        int64_t framesProduced = liveReserve;
+        const auto outputReady = [&] {
+            const auto until = shm->offlineUntil.load(std::memory_order_acquire);
+            return until >= 0 ? framesProduced >= until :
+                shm_ring_available(shm) >= liveReserve;
+        };
 
         while (!shm->child_shutdown) {
-            /* Process incoming MIDI from parent */
-            child_process_midi_fifo(shm, mc, rom);
-            child_drain_pending_params(shm, mc);
-            /* Self-contained single dump/inject (after drain so a dump reflects
-             * the latest param edits in the EditBuffer). */
-            child_handle_single_io(shm, mc, rom);
-
-            /* Throttle: don't let ring fill beyond target (keeps latency low) */
-            if (shm_ring_available(shm) >= RING_TARGET_FILL) {
-                usleep(500);
-                continue;
+            const bool throttled = outputReady();
+            if (throttled) {
+                // Arm before checking control work again. A notifier racing the
+                // final ring check clears the word so FUTEX_WAIT cannot miss it.
+                shm->output_waiting.exchange(1, std::memory_order_acq_rel);
             }
 
+            /* Process incoming MIDI from parent */
+            const bool midi_work = child_process_midi_fifo(shm, mc, rom);
+            const bool param_work = child_drain_pending_params(shm, mc);
+            /* Self-contained single dump/inject (after drain so a dump reflects
+             * the latest edits, including when no further audio renders will wake us). */
+            child_handle_single_io(shm, mc, rom, refresh_ctr, throttled && (midi_work || param_work));
+
+            /* Bounce produces only the output requested, even while the MPC is paused. */
+            if (throttled) {
+                if (!shm->child_shutdown && outputReady()) {
+                    // Preserve the pacing of MIDI bursts that exceed the per-iteration budget.
+                    const timespec midi_backlog_delay{0, 500000};
+                    const auto* timeout = midi_fifo_available(shm) > 0 ? &midi_backlog_delay : nullptr;
+                    syscall(SYS_futex, &shm->output_waiting, FUTEX_WAIT_PRIVATE, 1, timeout, nullptr, 0);
+                }
+                shm->output_waiting.exchange(0, std::memory_order_acq_rel);
+                continue;
+            }
+            if (shm->child_shutdown) break;
+
             /* Wait for DSP to produce enough frames */
+            const auto waitStart = shm->perfTrace ? now_us() : 0;
             audio_sem.wait();
             if (shm->child_shutdown) break;
 
@@ -1813,21 +2062,21 @@ static void child_main_impl(virus_shm_t *shm) {
             synthLib::TAudioOutputs outputs = {};
             outputs[0] = proc_l; outputs[1] = proc_r;
 
-            int64_t t0 = now_us();
+            const int64_t t0 = now_us();
+            mc->refillMidiQueues();
             dsp1->processAudio(inputs, outputs, EMU_CHUNK, EMU_CHUNK);
-            int64_t dt = now_us() - t0;
+            const int64_t now = now_us();
+            const int64_t dt = now - t0;
             shm->prof_process_us_total += dt;
             if ((int)dt > shm->prof_process_max_us) shm->prof_process_max_us = (int)dt;
             shm->emu_blocks++;
             shm->child_alive++;
 
             /* Peak tracking */
-            for (int i = 0; i < EMU_CHUNK; i++) {
-                float peak = fabsf(proc_l[i]);
-                float pr = fabsf(proc_r[i]);
-                if (pr > peak) peak = pr;
-                if (peak > shm->prof_peak_level) shm->prof_peak_level = peak;
-            }
+            float peak = shm->prof_peak_level;
+            for (int i = 0; i < EMU_CHUNK; i++)
+                peak = std::max(peak, std::max(fabsf(proc_l[i]), fabsf(proc_r[i])));
+            shm->prof_peak_level = peak;
 
             /* Check for dynamic clock change */
             {
@@ -1839,62 +2088,57 @@ static void child_main_impl(virus_shm_t *shm) {
                 }
             }
 
-            /* DSP thread CPU, ~every 2 s */
-            if ((shm->emu_blocks % 1465) == 1) {
-                static thread_local long last_ticks = 0;
-                static thread_local int64_t last_us = 0;
-                const long tk = dsp_thread_ticks();
-                const int64_t nw = now_us();
-                if (last_us && nw > last_us) shm->dsp_cpu_pct = (int)((tk - last_ticks) * 1000000LL / (nw - last_us));   /* ticks are 1/100 s */
-                last_ticks = tk;
-                last_us = nw;
-            }
-            /* Periodic stats */
-            if ((shm->emu_blocks % 1465) == 1) {
-                int64_t now = now_us();
+            if (const int64_t interval = now - last_sample_us; interval >= 2000000) {
+                const int64_t dsp_us = have_dsp_clock ? now_us(dsp_clock) : 0;
+                const int64_t emu_us = now_us(CLOCK_THREAD_CPUTIME_ID);
+                if (dsp_us >= last_dsp_us)
+                    shm->dsp_cpu_pct.store((dsp_us - last_dsp_us) * 100 / interval, std::memory_order_relaxed);
+                if (emu_us >= last_emu_us)
+                    shm->emu_cpu_pct.store((emu_us - last_emu_us) * 100 / interval, std::memory_order_relaxed);
+                last_sample_us = now;
+                last_dsp_us = dsp_us;
+                last_emu_us = emu_us;
                 double elapsed_s = (now - shm->prof_start_us) / 1000000.0;
                 double mips = 0;
                 if (elapsed_s > 0.1)
                     mips = (double)shm->emu_blocks * EMU_CHUNK * 2304.0 / elapsed_s / 1000000.0;
                 vlog("[child] blk=%d buf=%d ur=%d mips=%.1f peak=%.3f",
-                     shm->emu_blocks, shm_ring_available(shm), shm->underrun_count, mips,
+                     shm->emu_blocks, shm_ring_available(shm), shm->underrun_count.load(std::memory_order_relaxed), mips,
                      (double)shm->prof_peak_level);
                 shm->prof_peak_level = 0.0f;
             }
 
             /* Resample 46875→44100 (4-point cubic) */
             float gain = ((shm->gain_percent > 0) ? (shm->gain_percent / 100.0f) : OUTPUT_GAIN) * HEADROOM_MAKEUP;
-            int16_t resampled[RESAMPLE_MAX_OUT * 2];
+            int16_t resampled[resampleMaxOut * 2];
             int out_count = resample_block(&rs, proc_l, proc_r, EMU_CHUNK, gain,
-                                           resampled, RESAMPLE_MAX_OUT);
+                                           resampled, resampleMaxOut);
 
             /* Write to shared ring buffer */
             if (shm_ring_free(shm) < out_count) continue;
-            int wr = shm->ring_write;
-            for (int i = 0; i < out_count; i++) {
-                shm->audio_ring[wr * 2 + 0] = resampled[i * 2 + 0];
-                shm->audio_ring[wr * 2 + 1] = resampled[i * 2 + 1];
-                wr = (wr + 1) % AUDIO_RING_SIZE;
-            }
-            __sync_synchronize();   /* publish samples before the index (ARM weak ordering) */
-            shm->ring_write = wr;
+            write_audio_ring(shm, resampled, out_count);
+            framesProduced += out_count;
+            if (shm->perfTrace)
+                shm->perfTrace->emulator({now_us(), osirus::PerformanceTrace::Produce, out_count,
+                                          shm_ring_available(shm), static_cast<int>(t0 - waitStart), static_cast<int>(dt)});
         }
     }
 
-cleanup:
-    vlog("[child] shutting down");
-    audio.setCallback(nullptr, 0);
-    audio.terminate();
-    delete mc;
-    delete dsp1;
-    delete rom;
-    vlog("[child] exiting");
 }
 
 static void child_main(virus_shm_t *shm) {
-    child_main_impl(shm);
-    __sync_synchronize();
+    try {
+        child_main_impl(shm);
+    } catch (const std::exception& e) {
+        snprintf(shm->load_error, sizeof(shm->load_error), "Emulator failed: %s", e.what());
+        shm->child_ready = false;
+        shm->initialized = 1;
+        shm->loading_complete = 1;
+        vlog("[child] %s", shm->load_error);
+    }
+    vlog("[child] exiting");
     shm->emu_exited = 1;
+    shm->wakeOfflineReader();
 }
 
 static void *emu_thread_entry(void *arg) {
@@ -1909,7 +2153,7 @@ static void *emu_thread_entry(void *arg) {
 /* Join the emulator thread (it exits once child_shutdown is set). */
 static void join_emu_thread(virus_instance_t *inst) {
     if (!inst->emu_thread_joinable) return;
-    inst->shm->child_shutdown = 1;
+    inst->shm->requestShutdown();
     pthread_join(inst->emu_thread, nullptr);
     inst->emu_thread_joinable = 0;
 }
@@ -1937,8 +2181,10 @@ static int start_emu_and_wait(virus_instance_t *inst) {
         vlog("start_emu: instance destroying, abandoning boot");
         return -1;
     }
-    if (!shm->emu_exited)
+    if (!shm->emu_exited) {
         snprintf((char*)shm->load_error, sizeof(shm->load_error), "DSP boot timed out (60s)");
+        shm->requestShutdown();
+    }
     shm->initialized = 1; shm->loading_complete = 1;
     return -1;
 }
@@ -1952,14 +2198,23 @@ static void kill_child_and_reset(virus_instance_t *inst) {
     /* Reset transient state but keep config */
     shm->ring_read = 0;
     shm->ring_write = 0;
+    shm->offlineUntil.store(-1, std::memory_order_relaxed);
+    shm->offlineMidi.stop();
+    shm->dsp_cpu_pct = 0;
+    shm->emu_cpu_pct = 0;
     shm->midi_read = 0;
     shm->midi_write = 0;
     shm->child_ready = 0;
-    shm->child_shutdown = 0;
+    {
+        const std::lock_guard<std::mutex> lock(shm->audio_wait_mutex);
+        shm->audio_wait.emplace(1);
+        shm->child_shutdown = false;
+    }
     shm->child_alive = 0;
     shm->emu_exited = 0;
     shm->initialized = 0;
     shm->loading_complete = 0;
+    shm->user_bank_count = 0;
     shm->load_error[0] = '\0';
     shm->underrun_count = 0;
     shm->emu_blocks = 0;
@@ -1967,7 +2222,7 @@ static void kill_child_and_reset(virus_instance_t *inst) {
     shm->prof_process_us_total = 0;
     shm->prof_process_max_us = 0;
     shm->prof_peak_level = 0.0f;
-    shm->prof_ring_min = 0;
+    shm->prof_ring_min = AUDIO_RING_SIZE;
     shm->dsp_clock_applied = 0;
     /* A4: drop the previous child's single. It belonged to the OLD ROM/child; leaving
      * it valid lets a get_state in the restart window serialize stale bytes under the
@@ -2034,6 +2289,8 @@ static void* restart_thread_func(void *arg) {
  * work and is at most returning, so the join here is immediate. Returns 0 on
  * success. */
 static int start_boot_worker(virus_instance_t *inst, void *(*fn)(void *)) {
+    const std::lock_guard<std::mutex> lock(inst->boot_thread_mutex);
+    if (inst->destroying || inst->boot_thread_running) return -1;
     if (inst->boot_thread_joinable) {
         pthread_join(inst->boot_thread, nullptr);
         inst->boot_thread_joinable = 0;
@@ -2056,16 +2313,25 @@ static void fav_load(virus_instance_t *inst);
 static void* v2_create_instance(const char *module_dir, const char *json_defaults) {
     (void)json_defaults;
 
-    virus_instance_t *inst = (virus_instance_t*)calloc(1, sizeof(virus_instance_t));
+    virus_instance_t *inst = new (std::nothrow) virus_instance_t{};
     if (!inst) return nullptr;
 
-    inst->shm = (virus_shm_t*)calloc(1, sizeof(virus_shm_t));
+    inst->shm = new (std::nothrow) virus_shm_t{};
     if (inst->shm) inst->shm->rom_active = -1;
     if (!inst->shm) {
-        free(inst);
+        delete inst;
         return nullptr;
     }
+    {
+        const std::lock_guard<std::mutex> lock(g_resources_mutex);
+        ++g_active_instances;
+    }
     strncpy((char*)inst->shm->module_dir, module_dir, sizeof(inst->shm->module_dir) - 1);
+    try {
+        inst->shm->perfTrace = osirus::PerformanceTrace::open(module_dir);
+    } catch (const std::bad_alloc&) {
+        // A diagnostic allocation must not prevent the instrument from loading.
+    }
     for (int i = 0; i < 128; i++) inst->held_note[i] = -1;  /* no notes held yet */
 
     /* Set default CC values (Virus Page A indices) */
@@ -2074,11 +2340,15 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
     inst->shm->cc_values[91] = 100;  /* Patch Volume */
 
     vlog("create_instance from %s", module_dir);
-    inst->fav_current = -1;   /* none picked: calloc's 0 read as "favourite 1 is the sound" until the first preset load */
+    inst->fav_current = -1;   /* no favourite selected */
     fav_load(inst);
     snprintf((char*)inst->shm->loading_status, sizeof(inst->shm->loading_status), "Initializing...");
 
-    start_boot_worker(inst, boot_thread_func);
+    if (start_boot_worker(inst, boot_thread_func) != 0) {
+        snprintf(inst->shm->load_error, sizeof(inst->shm->load_error), "Could not start the boot worker");
+        inst->shm->initialized = 1;
+        inst->shm->loading_complete = 1;
+    }
     return inst;
 }
 
@@ -2089,30 +2359,58 @@ static void v2_destroy_instance(void *instance) {
 
     /* Signal child to shutdown, and any boot/restart worker to bail out */
     inst->destroying = 1;
-    if (inst->shm) inst->shm->child_shutdown = 1;
+    inst->shm->requestShutdown();
 
     /* Join the boot/restart worker -- whether or not it still reports
      * running, it must have LEFT this library before we return and the host
      * dlclose()s us. */
-    if (inst->boot_thread_joinable) {
-        pthread_join(inst->boot_thread, nullptr);
-        inst->boot_thread_joinable = 0;
+    {
+        const std::lock_guard<std::mutex> lock(inst->boot_thread_mutex);
+        if (inst->boot_thread_joinable)
+            pthread_join(inst->boot_thread, nullptr);
     }
 
     /* Stop the emulator thread; it must be gone before the host dlclose()s us */
     join_emu_thread(inst);
 
-    free(inst->shm);
-
-    if (inst->pending_state) free(inst->pending_state);
-    free(inst);
+    delete inst->shm;
+    delete inst;
     vlog("destroyed");
+    const std::lock_guard<std::mutex> lock(g_resources_mutex);
+    if (--g_active_instances == 0) {
+        g_rom_catalog.clear();
+        g_rom_cache.clear();
+        g_bank_cache.clear();
+        if (g_vlog) {
+            fclose(g_vlog);
+            g_vlog = nullptr;
+        }
+    }
 }
 
-static void v2_on_midi(void *instance, const uint8_t *msg, int len, int source) {
+static void on_midi(void *instance, const uint8_t *msg, int len, int64_t offlineFrame) {
     virus_instance_t *inst = (virus_instance_t*)instance;
     if (!inst || !inst->shm || !inst->shm->initialized || len < 1) return;
-    (void)source;
+
+    // While the host transport supplies clock, discard a second clock received as MIDI.
+    using namespace synthLib;
+    if ((msg[0] == M_TIMINGCLOCK || msg[0] == M_START || msg[0] == M_CONTINUE ||
+         msg[0] == M_STOP || msg[0] == M_SONGPOSITION) &&
+         inst->shm->midiClock.followsHost(inst->shm->transportGeneration.load(std::memory_order_relaxed))) return;
+
+    const auto send = [&](const uint8_t* bytes, int size) {
+        const uint8_t status = bytes[0] & 0xF0;
+        // Bank and program changes still go through the engine's preset loader.
+        const bool preset = status == 0xC0 || (status == 0xB0 && size >= 3 && (bytes[1] == 0 || bytes[1] == 32));
+        if (offlineFrame >= 0 && bytes[0] < 0xF0 && !preset) {
+            if (!inst->shm->offlineMidi.push(offlineFrame, status, size > 1 ? bytes[1] : 0,
+                                             size > 2 ? bytes[2] : 0))
+                inst->shm->offlineMidiDropped.fetch_add(1, std::memory_order_relaxed);
+            inst->offlineNotes |= status == 0x80 || status == 0x90;
+        } else {
+            midi_fifo_push(inst->shm, bytes, size);
+        }
+    };
 
     uint8_t modified[8];
     int n = len > 8 ? 8 : len;
@@ -2146,7 +2444,7 @@ static void v2_on_midi(void *instance, const uint8_t *msg, int len, int source) 
         }
         uint8_t ch = msg[0] & 0x0F;
         uint8_t cp[2] = { (uint8_t)(0xD0 | ch), max_p };
-        midi_fifo_push(inst->shm, cp, 2);
+        send(cp, 2);
         return;
     }
 
@@ -2188,15 +2486,45 @@ static void v2_on_midi(void *instance, const uint8_t *msg, int len, int source) 
         if (msg[1] != 0 && msg[1] != 32) inst->params_user_dirty = 1;  /* R1: param-CC edit (not bank select) */
     }
 
+    if (status == 0xB0 && len >= 3 && (msg[1] == 0 || msg[1] == 32)) {
+        const int bank = msg[1] == 32 && msg[2] > 0 ? msg[2] - 1 : msg[2];
+        const int count = inst->shm->bank_count;
+        if (bank < (count > 0 ? count : VIRUS_MAX_BANKS)) inst->next_midi_bank = bank;
+        return;
+    }
+
     if (status == 0xC0 && len >= 2) {
-        clear_param_overrides(inst->shm);
-        inst->params_user_dirty = 0;   /* R1: a preset load supersedes pre-load edits */
-    } else if (status == 0xB0 && len >= 3 && (msg[1] == 0 || msg[1] == 32)) {
-        clear_param_overrides(inst->shm);
+        auto *shm = inst->shm;
+        const int pending = inst->next_midi_bank.load();
+        const int bank = pending >= 0 ? pending : shm->current_bank;
+        const int count = bank_preset_count(shm, bank);
+        if (msg[1] >= (shm->child_ready ? count : VIRUS_MAX_PRESETS_PER_BANK) ||
+            midi_fifo_free(shm) < 4) return;
+        if (pending >= 0) {
+            int expected = pending;
+            inst->next_midi_bank.compare_exchange_strong(expected, -1);
+        }
+        clear_param_overrides(shm);
+        inst->params_user_dirty = 0;
+        // Publish the requested bank/program as a single FIFO record.
+        shm->current_bank = bank;
+        shm->current_preset = msg[1];
+        inst->bank_page = bank / BANK_SLOTS;
+        inst->patch_page = msg[1] / PATCH_SLOTS;
+        ++shm->preset_req_gen;
+        const uint8_t program[] = {0xC0, msg[1], static_cast<uint8_t>(bank)};
+        midi_fifo_push(shm, program, sizeof program);
+        return;
     }
 
     /* Push to shared MIDI FIFO for child to consume */
-    midi_fifo_push(inst->shm, modified, n);
+    if (offlineFrame >= 0 && status == 0xB0 && n >= 3 && modified[1] == 7)
+        modified[2] = static_cast<uint8_t>((modified[2] & 0x7f) * HEADROOM_CC7 / 127);
+    send(modified, n);
+}
+
+static void v2_on_midi(void *instance, const uint8_t *msg, int len, int /* source */) {
+    on_midi(instance, msg, len, -1);
 }
 
 static int hex_nibble(char c) {
@@ -2285,8 +2613,6 @@ static void apply_restored_dsp_clock(virus_shm_t *shm, int restored) {
 
 /* BANKS page list tiles: bank_slot_1..BANK_SLOTS (a tap picks the bank), patch_slot_1..PATCH_SLOTS (a tap picks that preset of the
  * current bank's page), patch_page_prev/next, patch_page_text. A tile's text is get_param(key), its lit state get_param(key + "_on"). */
-#define BANK_SLOTS 12
-#define PATCH_SLOTS 32
 
 /* "<prefix><n>" or "<prefix><n>_on": n (1-based) or 0 when key is not that; *on set for the "_on" form */
 static int slot_key(const char *key, const char *prefix, int max, int *on) {
@@ -2304,16 +2630,36 @@ static int bank_pages(virus_shm_t *shm) {
 }
 
 static int patch_pages(virus_shm_t *shm) {
-    const int c = shm->cur_bank_preset_count > 0 ? shm->cur_bank_preset_count : shm->preset_count;
+    const int c = bank_preset_count(shm, shm->current_bank);
     return c > 0 ? (c + PATCH_SLOTS - 1) / PATCH_SLOTS : 1;
 }
 
-/* ---- Favourites ----------------------------------------------------------------------------------------------------------
- * File: "OSFAV1\n\0" then records of 32 name bytes + 512 single bytes. MPC lists FAV_SLOTS programs ("favourite" 0..FAV_SLOTS-1, the
- * wrapper reads the count at load); slots past fav_count are named "-". While the current patch is not a picked favourite the engine
- * reports the first EMPTY slot as current (the menu opens beside the favourites), so picking favourite 1 is never "the program that is already current" (the wrapper ignores that). */
+static int visible_bank_page(const virus_instance_t *inst) {
+    return std::min(inst->bank_page.load(), bank_pages(inst->shm) - 1);
+}
+
+static int visible_patch_page(const virus_instance_t *inst) {
+    return std::min(inst->patch_page.load(), patch_pages(inst->shm) - 1);
+}
+
+/* The version 1 file stores contiguous records. Version 2 uses empty names for vacant slots.
+ * The 32nd name byte identifies the Virus model on which the single was saved. */
 #define FAV_SLOTS 64
-static const char FAV_MAGIC[8] = {'O', 'S', 'F', 'A', 'V', '1', '\n', 0};
+static const char FAV_MAGIC[8] = {'O', 'S', 'F', 'A', 'V', '2', '\n', 0};
+
+static bool fav_used(const virus_instance_t *inst, int slot) {
+    return slot >= 0 && slot < FAV_SLOTS && inst->fav_name[slot][0];
+}
+
+static bool fav_matches_model(const virus_instance_t *inst, int slot) {
+    return fav_used(inst, slot) &&
+           (!inst->fav_name[slot][31] || inst->fav_name[slot][31] == inst->shm->rom_model_name[0]);
+}
+
+static int fav_first_free(const virus_instance_t *inst) {
+    for (int i = 0; i < FAV_SLOTS; ++i) if (!fav_used(inst, i)) return i;
+    return FAV_SLOTS;
+}
 
 static void fav_path(virus_instance_t *inst, char *out, size_t n) { snprintf(out, n, "%s/favourites.dat", (const char*)inst->shm->module_dir); }
 
@@ -2323,11 +2669,20 @@ static void fav_load(virus_instance_t *inst) {
     FILE *f = fopen(path, "rb");
     if (!f) return;
     char magic[8];
-    if (fread(magic, 1, 8, f) == 8 && memcmp(magic, FAV_MAGIC, 8) == 0) {
-        while (inst->fav_count < FAV_SLOTS) {
-            const int i = inst->fav_count;
-            if (fread(inst->fav_name[i], 1, 32, f) != 32 || fread(inst->fav_data[i], 1, 512, f) != 512) break;
-            inst->fav_count++;
+    if (fread(magic, 1, sizeof magic, f) == sizeof magic) {
+        const bool legacy = magic[5] == '1';
+        if (legacy) magic[5] = '2';
+        if (!memcmp(magic, FAV_MAGIC, sizeof magic)) {
+            for (int i = 0; i < FAV_SLOTS; ++i) {
+                char name[32];
+                if (fread(name, 1, sizeof name, f) != sizeof name ||
+                    fread(inst->fav_data[i], 1, 512, f) != 512) break;
+                name[30] = 0;
+                if (!name[0] && legacy) snprintf(name, 31, "Favourite %d", i + 1);
+                if (!name[0]) continue;
+                memcpy(inst->fav_name[i], name, sizeof name);
+                ++inst->fav_count;
+            }
         }
     }
     fclose(f);
@@ -2339,37 +2694,53 @@ static bool fav_write(virus_instance_t *inst) {
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
     if (!f) { vlog("[fav] cannot write %s: %s", tmp, strerror(errno)); return false; }
-    bool ok = fwrite(FAV_MAGIC, 1, 8, f) == 8;
-    for (int i = 0; ok && i < inst->fav_count; i++)
-        ok = fwrite(inst->fav_name[i], 1, 32, f) == 32 && fwrite(inst->fav_data[i], 1, 512, f) == 512;
+    bool ok = fwrite(FAV_MAGIC, 1, sizeof FAV_MAGIC, f) == sizeof FAV_MAGIC;
+    int end = FAV_SLOTS;
+    while (end > 0 && !fav_used(inst, end - 1)) --end;
+    const uint8_t empty[512] = {};
+    for (int i = 0; ok && i < end; ++i) {
+        const auto *data = fav_used(inst, i) ? inst->fav_data[i] : empty;
+        ok = fwrite(inst->fav_name[i], 1, 32, f) == 32 && fwrite(data, 1, 512, f) == 512;
+    }
     ok = (fclose(f) == 0) && ok;
     if (ok) ok = rename(tmp, path) == 0;
     if (!ok) vlog("[fav] write failed: %s", strerror(errno));
     return ok;
 }
 
-/* store a 512-byte single as the next favourite, named `name` (empty: the patch's own name) */
+// Caller holds fav_mutex.
 static void fav_store(virus_instance_t *inst, const uint8_t *data, const char *name) {
     virus_shm_t *shm = inst->shm;
-    if (inst->fav_count >= FAV_SLOTS) { vlog("[fav] not saved (list full)"); return; }
-    for (int i = 0; i < inst->fav_count; i++)
-        if (memcmp(inst->fav_data[i], data, 512) == 0) {   /* already there: a new name renames it */
-            if (name && name[0]) { snprintf(inst->fav_name[i], 31, "%s", name); fav_write(inst); inst->fav_gen++; }
-            return;
-        }
-    virusLib::ROMFile::TPreset pd{};
-    for (int i = 0; i < 512; i++) pd[i] = data[i];
-    std::string nm = name && name[0] ? std::string(name) : virusLib::ROMFile::getSingleName(pd);
-    while (!nm.empty() && nm.back() == ' ') nm.pop_back();
-    const int i = inst->fav_count;
-    memset(inst->fav_name[i], 0, 32);
-    if (nm.empty()) snprintf(inst->fav_name[i], 31, "Favourite %d", i + 1);
-    else snprintf(inst->fav_name[i], 31, "%s", nm.c_str());
-    inst->fav_name[i][31] = shm->rom_model_name[0];   /* the ROM it was made on: 'A', 'B' or 'C' (0 = an older file: any) */
-    memcpy(inst->fav_data[i], data, 512);
-    inst->fav_count++;
-    if (!fav_write(inst)) inst->fav_count--;
-    else { vlog("[fav] saved %d: \"%s\"", i + 1, inst->fav_name[i]); inst->fav_gen++; }
+    const auto matches = [&](int i) {
+        return fav_matches_model(inst, i) && memcmp(inst->fav_data[i], data, 512) == 0;
+    };
+    int slot = inst->fav_stamp == shm->preset_req_gen && matches(inst->fav_current) ? inst->fav_current : -1;
+    for (int i = 0; slot < 0 && i < FAV_SLOTS; ++i) if (matches(i)) slot = i;
+    const bool adding = slot < 0;
+    if (!adding && (!name || !name[0])) return;
+    if (adding) slot = fav_first_free(inst);
+    if (slot == FAV_SLOTS) { vlog("[fav] not saved (list full)"); return; }
+
+    virusLib::ROMFile::TPreset patch{};
+    std::copy_n(data, 512, patch.begin());
+    std::string label = name && name[0] ? std::string(name) : virusLib::ROMFile::getSingleName(patch);
+    while (!label.empty() && label.back() == ' ') label.pop_back();
+    char previous[32];
+    memcpy(previous, inst->fav_name[slot], sizeof previous);
+    char (&stored)[32] = inst->fav_name[slot];
+    memset(stored, 0, sizeof stored);
+    if (label.empty()) snprintf(stored, 31, "Favourite %d", slot + 1);
+    else snprintf(stored, 31, "%s", label.c_str());
+    stored[31] = adding ? shm->rom_model_name[0] : previous[31];
+    if (adding) memcpy(inst->fav_data[slot], data, 512);
+    if (!fav_write(inst)) {
+        memcpy(stored, previous, sizeof previous);
+        return;
+    }
+    if (adding) ++inst->fav_count;
+    ++inst->fav_gen;
+    inst->fav_current = slot;
+    inst->fav_stamp = shm->preset_req_gen;
 }
 
 /* save the live patch (the whole edit buffer, including knob tweaks) as the next favourite */
@@ -2388,20 +2759,168 @@ static void fav_begin(virus_instance_t *inst) {
     for (int i = 0; i < 512; i++) inst->fav_pend[i] = shm->current_single[i];
 }
 
-static int bank_patch_count(virus_shm_t *shm, int bank) {
-    if (bank < 0 || bank >= shm->bank_count) return 0;
-    if (bank < shm->rom_bank_count) return shm->preset_count;
-    return shm->user_banks[bank - shm->rom_bank_count].preset_count;
+static void fav_delete(virus_instance_t *inst) {
+    const int slot = inst->fav_current;
+    if (!fav_used(inst, slot) || inst->fav_stamp != inst->shm->preset_req_gen) return;
+    char previous[32];
+    memcpy(previous, inst->fav_name[slot], sizeof previous);
+    memset(inst->fav_name[slot], 0, sizeof previous);
+    if (!fav_write(inst)) {
+        memcpy(inst->fav_name[slot], previous, sizeof previous);
+        return;
+    }
+    --inst->fav_count;
+    ++inst->fav_gen;
+    inst->fav_current = -1;
 }
 
-static void fav_delete(virus_instance_t *inst) {
-    const int d = inst->fav_current;
-    if (d < 0 || d >= inst->fav_count || inst->fav_stamp != inst->shm->preset_req_gen) return;   /* only the one that is the current patch */
-    for (int i = d; i + 1 < inst->fav_count; i++) { memcpy(inst->fav_name[i], inst->fav_name[i + 1], 32); memcpy(inst->fav_data[i], inst->fav_data[i + 1], 512); }
-    inst->fav_count--;
-    fav_write(inst);
-    inst->fav_gen++;
-    inst->fav_current = -1;
+// Caller holds fav_mutex.
+static bool fav_pick(virus_instance_t *inst, int slot) {
+    auto *shm = inst->shm;
+    if (!shm->child_ready || !fav_matches_model(inst, slot)) return false;
+    const std::lock_guard<std::mutex> lock(inst->state_mutex);
+    clear_param_overrides(shm);
+    inst->params_user_dirty = 0;
+    for (int i = 0; i < 512; ++i) shm->pending_single[i] = inst->fav_data[slot][i];
+    __sync_synchronize();
+    ++shm->pending_single_req_gen;
+    shm->wakeOutput();
+    inst->fav_current = slot;
+    inst->fav_stamp = shm->preset_req_gen;
+    inst->force_next_preset = 1;
+    inst->force_next_bank = 1;
+    return true;
+}
+
+/* Called with state_mutex held. A state waiting on boot can be saved before it reaches the DSP. */
+static void restore_state(virus_instance_t *inst, const char *val) {
+    inst->next_midi_bank = -1;
+    virus_shm_t *shm = inst->shm;
+    inst->params_user_dirty = 0;   /* R1: a restore supersedes any pre-restore edits */
+    if (inst->boot_thread_running || !shm->loading_complete || !shm->child_ready) {
+        inst->pending_state = val;
+        return;
+    }
+    int ival;
+    int state_version = 1;
+    if (json_get_int(val, "state_version", &ival) == 0)
+        state_version = ival;
+
+    /* Check ROM first: if it's changing, the child will restart which
+     * resets the MIDI FIFO — so bank/preset/CC MIDI would be lost.
+     * Instead, save the full state as pending and let it re-apply
+     * after the new child boots with the correct ROM. */
+    if (json_get_int(val, "rom_index", &ival) == 0) {
+        if (ival >= 0 && (shm->rom_count == 0 || ival < shm->rom_count) &&
+            ival != (shm->rom_active >= 0 ? shm->rom_active : shm->rom_index)) {
+            /* against the ROM that is RUNNING, not the recorded choice: a host that restores the saved rom_index as a plain
+             * parameter first has already recorded it, and the state must still switch the ROM. */
+            shm->rom_index = ival;
+            /* Bug #15: reset DSP clock to auto so the restarting child
+             * re-derives the correct per-model default (A=100, B=45, C=35).
+             * kill_child_and_reset preserves dsp_clock_percent, so without
+             * this a stale clock (e.g. B's 45) from pending_state would be
+             * re-applied verbatim onto a Virus-A child -> underruns/dropouts.
+             * Mirrors the explicit rom_index setter (search "rom_index" below). */
+            shm->dsp_clock_percent = 0;
+            inst->pending_state = val;
+            if (shm->child_ready && !inst->boot_thread_running) {
+                start_boot_worker(inst, restart_thread_func);
+            }
+            return;
+        }
+    }
+
+    /* Self-contained recall: if the saved state embeds the actual single
+     * (Tier 2), write it straight into the EditBuffer and skip the fragile
+     * bank/preset reference + per-param overlay entirely. This survives
+     * bank/preset renumbering and deletion. */
+    {
+        uint8_t single_bytes[512];
+        if (json_get_hex(val, "single", single_bytes, 512) == 512) {
+            /* Keep the browser's bank/preset label roughly in sync (cosmetic;
+             * the audible patch comes from the embedded single). */
+            if (json_get_int(val, "bank", &ival) == 0 && ival >= 0 && ival < shm->bank_count) {
+                shm->current_bank = ival;
+                update_bank_name(shm, ival);
+                inst->bank_page = ival / BANK_SLOTS;
+            }
+            if (json_get_int(val, "preset", &ival) == 0 && ival >= 0 && ival < shm->preset_count)
+                shm->current_preset = ival;
+            for (int i = 0; i < 512; i++) shm->pending_single[i] = single_bytes[i];
+            __sync_synchronize();
+            shm->pending_single_req_gen++;
+            shm->wakeOutput();
+            if (json_get_int(val, "octave_transpose", &ival) == 0) {
+                if (ival < -4) ival = -4; if (ival > 4) ival = 4;
+                shm->octave_transpose = ival;
+            }
+            if (json_get_int(val, "dsp_clock", &ival) == 0) {
+                apply_restored_dsp_clock(shm, ival);  /* Bug #15: model-guarded */
+            }
+            if (json_get_int(val, "gain", &ival) == 0) {
+                if (ival < 1) ival = 1; if (ival > 100) ival = 100;
+                shm->gain_percent = ival;
+            }
+            /* Bug #14: a self-contained restore injects the saved single into
+             * the EditBuffer but never issues a Program Change, so current_bank/
+             * current_preset above name a ROM slot that was NOT actually loaded.
+             * Force the next preset/bank selection to bypass the "already current"
+             * no-op guards so the user can switch off this edit-buffer patch. */
+            inst->force_next_preset = 1;
+            inst->force_next_bank = 1;
+            shm_refresh_current_preset_name(shm);
+            return;
+        }
+    }
+
+    bool has_preset = false;
+    int preset_from_state = 0;
+    if (json_get_int(val, "bank", &ival) == 0 && ival >= 0 && ival < shm->bank_count) {
+        shm->current_bank = ival;
+        update_bank_name(shm, ival);
+        inst->bank_page = ival / BANK_SLOTS;
+    }
+    if (json_get_int(val, "preset", &ival) == 0 && ival >= 0 && ival < shm->preset_count) {
+        has_preset = true;
+        preset_from_state = ival;
+    }
+    if (json_get_int(val, "octave_transpose", &ival) == 0) {
+        if (ival < -4) ival = -4; if (ival > 4) ival = 4;
+        shm->octave_transpose = ival;
+    }
+    if (json_get_int(val, "dsp_clock", &ival) == 0) {
+        apply_restored_dsp_clock(shm, ival);  /* Bug #15: model-guarded */
+    }
+    if (json_get_int(val, "gain", &ival) == 0) {
+        if (ival < 1) ival = 1; if (ival > 100) ival = 100;
+        shm->gain_percent = ival;
+    }
+    std::array<uint8_t, REFERENCE_PRESET_SIZE> reference;
+    reference.fill(PARAM_NOT_SAVED);
+    if (state_version >= VIRUS_STATE_VERSION) {
+        for (int i = 0; i < NUM_PARAMS; i++) {
+            if (json_get_int(val, g_params[i].key, &ival) == 0) {
+                if (ival < g_params[i].min_val) ival = g_params[i].min_val;
+                if (ival > g_params[i].max_val) ival = g_params[i].max_val;
+                if (has_preset) reference[REFERENCE_PRESET_HEADER_SIZE + i] = (uint8_t)ival;
+                else send_param_midi(shm, &g_params[i], ival);
+            }
+        }
+    } else {
+        vlog("[parent] legacy state detected; skipping per-parameter restore");
+    }
+    if (has_preset && midi_fifo_free(shm) >= REFERENCE_PRESET_SIZE + 1) {
+        reference[0] = 0xC0;
+        reference[1] = (uint8_t)preset_from_state;
+        reference[2] = bank_index_to_midi_lsb(shm->current_bank, shm->bank_count);
+        clear_param_overrides(shm);
+        shm->current_preset = preset_from_state;
+        shm->preset_req_gen++;
+        midi_fifo_push_record(shm, reference.data(), REFERENCE_PRESET_SIZE);
+    }
+    shm_refresh_current_preset_name(shm);
+    return;
 }
 
 static void v2_set_param(void *instance, const char *key, const char *val) {
@@ -2412,16 +2931,21 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
     {
         int on = 0, n;
         if ((n = slot_key(key, "bank_slot_", BANK_SLOTS, &on)) != 0) {
-            if (!on && atoi(val) != 0) { char b[16]; snprintf(b, sizeof b, "%d", inst->bank_page * BANK_SLOTS + n - 1); v2_set_param(instance, "bank_index", b); }
+            if (!on && atoi(val) != 0) { char b[16]; snprintf(b, sizeof b, "%d", visible_bank_page(inst) * BANK_SLOTS + n - 1); v2_set_param(instance, "bank_index", b); }
             return;
         }
         if ((n = slot_key(key, "patch_slot_", PATCH_SLOTS, &on)) != 0) {
-            if (!on && atoi(val) != 0) { char b[16]; snprintf(b, sizeof b, "%d", inst->patch_page * PATCH_SLOTS + n - 1); v2_set_param(instance, "preset", b); }
+            if (!on && atoi(val) != 0) { char b[16]; snprintf(b, sizeof b, "%d", visible_patch_page(inst) * PATCH_SLOTS + n - 1); v2_set_param(instance, "preset", b); }
             return;
         }
-        if (strcmp(key, "fav_save") == 0)   { if (atoi(val) != 0) fav_save(inst); return; }
-        if (strcmp(key, "fav_begin") == 0)  { fav_begin(inst); return; }
+        if (strcmp(key, "fav_save") == 0 || strcmp(key, "fav_begin") == 0) {
+            const std::lock_guard<std::mutex> lock(inst->fav_mutex);
+            if (strcmp(key, "fav_begin") == 0) fav_begin(inst);
+            else if (atoi(val) != 0) fav_save(inst);
+            return;
+        }
         if (strcmp(key, "fav_save_as") == 0) {
+            const std::lock_guard<std::mutex> lock(inst->fav_mutex);
             if (inst->fav_pend_ok) { fav_store(inst, inst->fav_pend, val); inst->fav_pend_ok = 0; }
             else fav_save(inst);
             return;
@@ -2429,13 +2953,13 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         if (strcmp(key, "random_patch") == 0) {   /* RANDOM: any patch of any loaded bank (ROM and user), never the current one */
             if (atoi(val) == 0 || !shm->child_ready || shm->bank_count < 1) return;
             int total = 0;
-            for (int b = 0; b < shm->bank_count; b++) total += bank_patch_count(shm, b);
+            for (int b = 0; b < shm->bank_count; b++) total += bank_preset_count(shm, b);
             if (total < 2) return;
             if (!inst->rng) inst->rng = (uint32_t)mono_ms() * 2654435761u | 1u;
             for (int tries = 0; tries < 8; tries++) {
                 inst->rng ^= inst->rng << 13; inst->rng ^= inst->rng >> 17; inst->rng ^= inst->rng << 5;
                 int k = (int)(inst->rng % (uint32_t)total), b = 0;
-                while (k >= bank_patch_count(shm, b)) k -= bank_patch_count(shm, b++);
+                while (k >= bank_preset_count(shm, b)) k -= bank_preset_count(shm, b++);
                 if (b == shm->current_bank && k == shm->current_preset) continue;
                 char v[16];
                 if (b != shm->current_bank) { snprintf(v, sizeof v, "%d", b); v2_set_param(instance, "bank_index", v); }
@@ -2444,25 +2968,36 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             }
             return;
         }
-        if (strcmp(key, "fav_delete") == 0) { if (atoi(val) != 0) fav_delete(inst); return; }
-        if (strcmp(key, "favourite") == 0) {
-            const int idx = atoi(val);
-            const char fm = idx >= 0 && idx < inst->fav_count ? inst->fav_name[idx][31] : 0;
-            if (idx >= 0 && idx < inst->fav_count && shm->child_ready && (fm == 0 || fm == shm->rom_model_name[0])) {   /* another model's single is not loaded: it underran a Virus A */
-                for (int i = 0; i < 512; i++) shm->pending_single[i] = inst->fav_data[idx][i];
-                __sync_synchronize();
-                shm->pending_single_req_gen++;
-                inst->fav_current = idx;
+        if (strcmp(key, "fav_delete") == 0) {
+            const std::lock_guard<std::mutex> lock(inst->fav_mutex);
+            if (atoi(val) != 0) fav_delete(inst);
+            return;
+        }
+        if (const bool padFavourite = strcmp(key, "pad_favourite") == 0; padFavourite || strcmp(key, "favourite") == 0) {
+            const std::lock_guard<std::mutex> lock(inst->fav_mutex);
+            const int slot = atoi(val);
+            if (slot >= 0 && slot < FAV_SLOTS && !fav_pick(inst, slot) && !padFavourite) {
+                inst->fav_current = slot;
                 inst->fav_stamp = shm->preset_req_gen;
-                inst->force_next_preset = 1;   /* same as a self-contained restore: the bank/preset indices no longer name what is loaded */
-                inst->force_next_bank = 1;
             }
-            else if (idx >= 0 && idx < FAV_SLOTS) { inst->fav_current = idx; inst->fav_stamp = shm->preset_req_gen; }   /* an empty or other-model slot: shown as picked, nothing loaded */
+            return;
+        }
+        if (strcmp(key, "reload_patch") == 0) {
+            if (atoi(val) == 0) return;
+            {
+                const std::lock_guard<std::mutex> lock(inst->fav_mutex);
+                if (inst->fav_stamp == shm->preset_req_gen && fav_pick(inst, inst->fav_current)) return;
+            }
+            inst->force_next_preset = 1;
+            char preset[16];
+            snprintf(preset, sizeof preset, "%d", shm->current_preset);
+            v2_set_param(instance, "preset", preset);
             return;
         }
         if (strcmp(key, "init_patch") == 0) {   /* the ROM's own " - Init - " single: bank A, preset 126, on A, B and C alike */
             if (atoi(val) != 0 && shm->child_ready && shm->bank_count > 0 && shm->preset_count > 126) {
                 v2_set_param(instance, "bank_index", "0");
+                inst->force_next_preset = 1;
                 v2_set_param(instance, "preset", "126");
                 inst->patch_page = 126 / PATCH_SLOTS;
             }
@@ -2470,14 +3005,14 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         }
         if (strcmp(key, "bank_page_next") == 0 || strcmp(key, "bank_page_prev") == 0) {
             if (atoi(val) != 0) {
-                const int d = key[10] == 'n' ? 1 : -1, pg = inst->bank_page + d;
+                const int d = key[10] == 'n' ? 1 : -1, pg = visible_bank_page(inst) + d;
                 if (pg >= 0 && pg < bank_pages(shm)) inst->bank_page = pg;
             }
             return;
         }
         if (strcmp(key, "patch_page_next") == 0 || strcmp(key, "patch_page_prev") == 0) {
             if (atoi(val) != 0) {
-                const int d = key[11] == 'n' ? 1 : -1, pg = inst->patch_page + d;
+                const int d = key[11] == 'n' ? 1 : -1, pg = visible_patch_page(inst) + d;
                 if (pg >= 0 && pg < patch_pages(shm)) inst->patch_page = pg;
             }
             return;
@@ -2485,134 +3020,11 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
     }
 
     if (strcmp(key, "state") == 0) {
-        inst->params_user_dirty = 0;   /* R1: a restore supersedes any pre-restore edits */
-        if (!shm->loading_complete || !shm->child_ready) {
-            if (inst->pending_state) free(inst->pending_state);
-            inst->pending_state = strdup(val);
-            inst->pending_state_valid = 1;
-            return;
-        }
-        int ival;
-        int state_version = 1;
-        if (json_get_int(val, "state_version", &ival) == 0)
-            state_version = ival;
-
-        /* Check ROM first: if it's changing, the child will restart which
-         * resets the MIDI FIFO — so bank/preset/CC MIDI would be lost.
-         * Instead, save the full state as pending and let it re-apply
-         * after the new child boots with the correct ROM. */
-        if (json_get_int(val, "rom_index", &ival) == 0) {
-            if (ival >= 0 && (shm->rom_count == 0 || ival < shm->rom_count) &&
-                ival != (shm->rom_active >= 0 ? shm->rom_active : shm->rom_index)) {
-                /* against the ROM that is RUNNING, not the recorded choice: a host that restores the saved rom_index as a plain
-                 * parameter first has already recorded it, and the state must still switch the ROM. */
-                shm->rom_index = ival;
-                /* Bug #15: reset DSP clock to auto so the restarting child
-                 * re-derives the correct per-model default (A=100, B=45, C=35).
-                 * kill_child_and_reset preserves dsp_clock_percent, so without
-                 * this a stale clock (e.g. B's 45) from pending_state would be
-                 * re-applied verbatim onto a Virus-A child -> underruns/dropouts.
-                 * Mirrors the explicit rom_index setter (search "rom_index" below). */
-                shm->dsp_clock_percent = 0;
-                if (inst->pending_state) free(inst->pending_state);
-                inst->pending_state = strdup(val);
-                inst->pending_state_valid = 1;
-                if (shm->child_ready && !inst->boot_thread_running) {
-                    start_boot_worker(inst, restart_thread_func);
-                }
-                return;
-            }
-        }
-
-        /* Self-contained recall: if the saved state embeds the actual single
-         * (Tier 2), write it straight into the EditBuffer and skip the fragile
-         * bank/preset reference + per-param overlay entirely. This survives
-         * bank/preset renumbering and deletion. */
-        {
-            uint8_t single_bytes[512];
-            if (json_get_hex(val, "single", single_bytes, 512) == 512) {
-                /* Keep the browser's bank/preset label roughly in sync (cosmetic;
-                 * the audible patch comes from the embedded single). */
-                if (json_get_int(val, "bank", &ival) == 0 && ival >= 0 && ival < shm->bank_count)
-                    shm->current_bank = ival;
-                if (json_get_int(val, "preset", &ival) == 0 && ival >= 0 && ival < shm->preset_count)
-                    shm->current_preset = ival;
-                for (int i = 0; i < 512; i++) shm->pending_single[i] = single_bytes[i];
-                __sync_synchronize();
-                shm->pending_single_req_gen++;
-                if (json_get_int(val, "octave_transpose", &ival) == 0) {
-                    if (ival < -4) ival = -4; if (ival > 4) ival = 4;
-                    shm->octave_transpose = ival;
-                }
-                if (json_get_int(val, "dsp_clock", &ival) == 0) {
-                    apply_restored_dsp_clock(shm, ival);  /* Bug #15: model-guarded */
-                }
-                if (json_get_int(val, "gain", &ival) == 0) {
-                    if (ival < 1) ival = 1; if (ival > 100) ival = 100;
-                    shm->gain_percent = ival;
-                }
-                /* Bug #14: a self-contained restore injects the saved single into
-                 * the EditBuffer but never issues a Program Change, so current_bank/
-                 * current_preset above name a ROM slot that was NOT actually loaded.
-                 * Force the next preset/bank selection to bypass the "already current"
-                 * no-op guards so the user can switch off this edit-buffer patch. */
-                inst->force_next_preset = 1;
-                inst->force_next_bank = 1;
-                shm_refresh_current_preset_name(shm);
-                return;
-            }
-        }
-
-        bool has_preset = false;
-        int preset_from_state = 0;
-        if (json_get_int(val, "bank", &ival) == 0 && ival >= 0 && ival < shm->bank_count) {
-            shm->current_bank = ival;
-            if (ival < shm->rom_bank_count)
-                snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "Bank %c", 'A' + ival);
-            else if (ival - shm->rom_bank_count < shm->user_bank_count)
-                snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "%s", shm->user_banks[ival - shm->rom_bank_count].name);
-            else
-                snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "Bank %d", ival + 1);
-        }
-        if (json_get_int(val, "preset", &ival) == 0 && ival >= 0 && ival < shm->preset_count) {
-            has_preset = true;
-            preset_from_state = ival;
-        }
-        if (has_preset) {
-            clear_param_overrides(shm);
-            shm->current_preset = preset_from_state;
-            /* Open a preset-sync request before queuing the PC so the child
-             * confirms against this generation once it has loaded the single. */
-            shm->preset_req_gen++;
-            __sync_synchronize();
-            uint8_t cc32[3] = { 0xB0, 32, bank_index_to_midi_lsb(shm->current_bank, shm->bank_count) };
-            midi_fifo_push(shm, cc32, 3);
-            uint8_t pc[2] = { 0xC0, (uint8_t)shm->current_preset };
-            midi_fifo_push(shm, pc, 2);
-        }
-        if (json_get_int(val, "octave_transpose", &ival) == 0) {
-            if (ival < -4) ival = -4; if (ival > 4) ival = 4;
-            shm->octave_transpose = ival;
-        }
-        if (json_get_int(val, "dsp_clock", &ival) == 0) {
-            apply_restored_dsp_clock(shm, ival);  /* Bug #15: model-guarded */
-        }
-        if (json_get_int(val, "gain", &ival) == 0) {
-            if (ival < 1) ival = 1; if (ival > 100) ival = 100;
-            shm->gain_percent = ival;
-        }
-        if (state_version >= VIRUS_STATE_VERSION) {
-            for (int i = 0; i < NUM_PARAMS; i++) {
-                if (json_get_int(val, g_params[i].key, &ival) == 0) {
-                    if (ival < g_params[i].min_val) ival = g_params[i].min_val;
-                    if (ival > g_params[i].max_val) ival = g_params[i].max_val;
-                    send_param_midi(shm, &g_params[i], ival);
-                }
-            }
-        } else {
-            vlog("[parent] legacy state detected; skipping per-parameter restore");
-        }
-        shm_refresh_current_preset_name(shm);
+        const std::lock_guard<std::mutex> favourite_lock(inst->fav_mutex);
+        const std::lock_guard<std::mutex> lock(inst->state_mutex);
+        inst->fav_current = -1;
+        inst->pending_state.clear();
+        restore_state(inst, val);
         return;
     }
     if (strcmp(key, "preset") == 0) {
@@ -2623,7 +3035,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         }
         /* Bound by the current bank's real count (user banks hold fewer than the
          * global preset_count); the child also re-bounds + falls back. */
-        int pmax = shm->cur_bank_preset_count > 0 ? shm->cur_bank_preset_count : shm->preset_count;
+        const int pmax = bank_preset_count(shm, shm->current_bank);
         if (idx >= 0 && idx < pmax) {
             /* Bug #14: skip the "already current" no-op once after a self-contained
              * restore, whose current_preset names a slot that was never loaded. */
@@ -2637,20 +3049,24 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             shm->current_preset = idx;
             shm->preset_req_gen++;
             __sync_synchronize();
-            uint8_t pc[2] = { 0xC0, (uint8_t)idx };
-            midi_fifo_push(shm, pc, 2);
+            const uint8_t pc[] = {0xC0, static_cast<uint8_t>(idx), static_cast<uint8_t>(shm->current_bank)};
+            midi_fifo_push(shm, pc, sizeof pc);
             shm_refresh_current_preset_name(shm);
         }
         return;
     }
     if (strcmp(key, "bank_index") == 0) {
         int idx = atoi(val);
-        if (idx >= 0 && idx < VIRUS_MAX_BANKS) inst->bank_page = idx / BANK_SLOTS;   /* the bank list shows the picked bank */
         if (!shm->child_ready) {   /* still booting: remember it, the emulator thread starts there */
-            if (idx >= 0 && idx < VIRUS_MAX_BANKS) { shm->boot_bank = shm->current_bank = idx; shm->boot_preset = shm->current_preset = 0; }
+            if (idx >= 0 && idx < VIRUS_MAX_BANKS) {
+                inst->bank_page = idx / BANK_SLOTS;
+                shm->boot_bank = shm->current_bank = idx;
+                shm->boot_preset = shm->current_preset = 0;
+            }
             return;
         }
         if (idx >= 0 && idx < shm->bank_count) {
+            inst->bank_page = idx / BANK_SLOTS;
             /* Bug #14: skip the "already current" no-op once after a self-contained
              * restore (see force_next_bank), so a bank reselect actually reloads. */
             if (idx == shm->current_bank && !inst->force_next_bank) {
@@ -2662,18 +3078,12 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             inst->params_user_dirty = 0;   /* R1: this load supersedes pre-load edits */
             shm->current_bank = idx;
             shm->current_preset = 0;
-            if (idx < shm->rom_bank_count)
-                snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "Bank %c", 'A' + idx);
-            else if (idx - shm->rom_bank_count < shm->user_bank_count)
-                snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "%s", shm->user_banks[idx - shm->rom_bank_count].name);
-            else
-                snprintf((char*)shm->bank_name, sizeof(shm->bank_name), "Bank %d", idx + 1);
+            inst->patch_page = visible_patch_page(inst);
+            update_bank_name(shm, idx);
             shm->preset_req_gen++;
             __sync_synchronize();
-            uint8_t cc32[3] = { 0xB0, 32, bank_index_to_midi_lsb(idx, shm->bank_count) };
-            midi_fifo_push(shm, cc32, 3);
-            uint8_t pc[2] = { 0xC0, 0 };
-            midi_fifo_push(shm, pc, 2);
+            const uint8_t pc[] = {0xC0, 0, static_cast<uint8_t>(idx)};
+            midi_fifo_push(shm, pc, sizeof pc);
             shm_refresh_current_preset_name(shm);
         }
         return;
@@ -3077,28 +3487,30 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
     {
         int on = 0, n;
         if ((n = slot_key(key, "bank_slot_", BANK_SLOTS, &on)) != 0) {
-            const int b = inst->bank_page * BANK_SLOTS + n - 1;
-            if (on) return snprintf(buf, buf_len, "%d", b == shm->current_bank ? 1 : 0);
+            const int b = visible_bank_page(inst) * BANK_SLOTS + n - 1;
+            if (on) return snprintf(buf, buf_len, "%d", b < shm->bank_count && b == shm->current_bank);
             if (b >= shm->bank_count) return snprintf(buf, buf_len, "%s", "");
             if (b < shm->rom_bank_count) return snprintf(buf, buf_len, "BANK %c", 'A' + b);
             return snprintf(buf, buf_len, "%s", shm->user_banks[b - shm->rom_bank_count].name);
         }
         if ((n = slot_key(key, "patch_slot_", PATCH_SLOTS, &on)) != 0) {
-            const int p = inst->patch_page * PATCH_SLOTS + n - 1;
-            const int pc = shm->cur_bank_preset_count > 0 ? shm->cur_bank_preset_count : shm->preset_count;
-            if (on) return snprintf(buf, buf_len, "%d", p == shm->current_preset ? 1 : 0);
+            const int p = visible_patch_page(inst) * PATCH_SLOTS + n - 1;
+            const int pc = bank_preset_count(shm, shm->current_bank);
+            if (on) return snprintf(buf, buf_len, "%d", p < pc && p == shm->current_preset);
             if (p >= pc) return snprintf(buf, buf_len, "%s", "");
             const char *nm = shm_lookup_preset_name(shm, shm->current_bank, p);
             return snprintf(buf, buf_len, "%03d %s", p + 1, nm ? nm : "");
         }
         if (strcmp(key, "bank_page_text") == 0)
-            return snprintf(buf, buf_len, "%d / %d", inst->bank_page + 1, bank_pages(shm));
+            return snprintf(buf, buf_len, "%d / %d", visible_bank_page(inst) + 1, bank_pages(shm));
         if (strcmp(key, "patch_page_text") == 0)
-            return snprintf(buf, buf_len, "PAGE %d / %d", inst->patch_page + 1, patch_pages(shm));
+            return snprintf(buf, buf_len, "PAGE %d / %d", visible_patch_page(inst) + 1, patch_pages(shm));
     }
 
     if (strcmp(key, "ready") == 0) return snprintf(buf, buf_len, "%d", shm->child_ready && !shm_still_loading(shm) ? 1 : 0);
     if (strcmp(key, "fav_gen") == 0) return snprintf(buf, buf_len, "%d", inst->fav_gen);
+    std::unique_lock<std::mutex> favourite_lock(inst->fav_mutex, std::defer_lock);
+    if (!strncmp(key, "fav_", 4) || !strncmp(key, "favourite", 9)) favourite_lock.lock();
     if (strcmp(key, "fav_count") == 0) return snprintf(buf, buf_len, "%d", inst->fav_count);
     if (strcmp(key, "fav_pending_name") == 0) {   /* the name +FAV offers: the patch's own name */
         virusLib::ROMFile::TPreset pd{};
@@ -3109,18 +3521,18 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
     }
     if (strncmp(key, "fav_name:", 9) == 0) {      /* favourite:<n> without the 15 s hold of the stats readout (the native front end polls it) */
         const int n = atoi(key + 9);
-        if (n < 0 || n >= inst->fav_count) return snprintf(buf, buf_len, "%s", "-");
+        if (!fav_used(inst, n)) return snprintf(buf, buf_len, "%s", "-");
         const char fm = inst->fav_name[n][31];
         if (fm == 0) return snprintf(buf, buf_len, "%.23s", inst->fav_name[n]);
         if (fm != shm->rom_model_name[0]) return snprintf(buf, buf_len, "%.19s <%c>", inst->fav_name[n], fm);
         return snprintf(buf, buf_len, "%.19s [%c]", inst->fav_name[n], fm);
     }
     if (strncmp(key, "favourite", 9) == 0 || strncmp(key, "fav_", 4) == 0) {
-        if (strcmp(key, "favourite") == 0) return snprintf(buf, buf_len, "%d", (inst->fav_current >= 0 && inst->fav_current < FAV_SLOTS && inst->fav_stamp == shm->preset_req_gen) ? inst->fav_current : (inst->fav_count < FAV_SLOTS ? inst->fav_count : FAV_SLOTS - 1));
+        if (strcmp(key, "favourite") == 0) return snprintf(buf, buf_len, "%d", (inst->fav_current >= 0 && inst->fav_current < FAV_SLOTS && inst->fav_stamp == shm->preset_req_gen) ? inst->fav_current : std::min(fav_first_free(inst), FAV_SLOTS - 1));
         if (key[9] == ':') {
             inst->fav_list_ms = mono_ms();
             const int n = atoi(key + 10);
-            if (n < 0 || n >= inst->fav_count) return snprintf(buf, buf_len, "%s", "-");
+            if (!fav_used(inst, n)) return snprintf(buf, buf_len, "%s", "-");
             const char fm = inst->fav_name[n][31];
             if (fm == 0) return snprintf(buf, buf_len, "%.23s", inst->fav_name[n]);   /* an older file: no model recorded, loads anywhere */
             if (fm != shm->rom_model_name[0]) return snprintf(buf, buf_len, "%.19s <%c>", inst->fav_name[n], fm);   /* made on another ROM: not loaded here */
@@ -3129,8 +3541,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         return snprintf(buf, buf_len, "0");
     }
     if (strcmp(key, "preset") == 0) return snprintf(buf, buf_len, "%d", shm->current_preset);
-    if (strcmp(key, "preset_count") == 0) return snprintf(buf, buf_len, "%d",
-        shm->cur_bank_preset_count > 0 ? shm->cur_bank_preset_count : shm->preset_count);
+    if (strcmp(key, "preset_count") == 0) return snprintf(buf, buf_len, "%d", bank_preset_count(shm, shm->current_bank));
     if (strcmp(key, "preset_name") == 0) {
         shm_refresh_current_preset_name(shm);
         return snprintf(buf, buf_len, "%s", (const char*)shm->preset_name);
@@ -3147,8 +3558,6 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
      * stale (UI/host see the old number) -> the setting appears to "snap back".
      * Fall back to applied (then a generic 40) only when percent==0 (auto mode). */
     if (strcmp(key, "dsp_clock") == 0) return snprintf(buf, buf_len, "%d", shm->dsp_clock_percent > 0 ? shm->dsp_clock_percent : (shm->dsp_clock_applied > 0 ? shm->dsp_clock_applied : 40));
-    /* "Yes" once a Virus B or C ROM is running: the skin shows the B/C-only panels only then (layout when=rom_bc:Yes) */
-    if (strcmp(key, "rom_bc") == 0) return snprintf(buf, buf_len, "%s", (shm->rom_model_name[0] == 'B' || shm->rom_model_name[0] == 'C') ? "Yes" : "No");
     /* "Yes" once a Virus B or C ROM is running: the skin shows the B/C-only panels only then (layout when=rom_bc:Yes) */
     if (strcmp(key, "rom_bc") == 0) return snprintf(buf, buf_len, "%s", (shm->rom_model_name[0] == 'B' || shm->rom_model_name[0] == 'C') ? "Yes" : "No");
     if (strcmp(key, "rom_model") == 0) return snprintf(buf, buf_len, "%s", shm->rom_model_name[0] ? (const char*)shm->rom_model_name : "?");
@@ -3202,21 +3611,34 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
     /* ENGINE readout on the main page: ring underruns since the emulator started, and the emulator thread's CPU (percent of one core) */
     if (strcmp(key, "engine_stats") == 0) {
         if (mono_ms() - inst->fav_list_ms < 15000 && inst->stats_cache[0]) return snprintf(buf, buf_len, "%s", inst->stats_cache);
-        if (inst->stats_cpu < 0 || abs(shm->dsp_cpu_pct - inst->stats_cpu) >= 10) inst->stats_cpu = shm->dsp_cpu_pct;   /* a number that moves a point every 2 s re-lists the host's menus */
-        const int n = snprintf(buf, buf_len, "DROPOUTS %d   DSP CPU %d%%", shm->underrun_count, inst->stats_cpu);
+        const int cpu = shm->dsp_cpu_pct.load(std::memory_order_relaxed);
+        if (inst->stats_cpu < 0 || abs(cpu - inst->stats_cpu) >= 10) inst->stats_cpu = cpu;   /* a number that moves a point every 2 s re-lists the host's menus */
+        const int n = snprintf(buf, buf_len, "DROPOUTS %d   DSP CPU %d%%",
+                               shm->underrun_count.load(std::memory_order_relaxed), inst->stats_cpu);
         snprintf(inst->stats_cache, sizeof inst->stats_cache, "%s", buf);
         return n;
     }
+    if (strcmp(key, "cpu_profile") == 0) {
+        return snprintf(buf, buf_len, "dsp_cpu=%d emu_cpu=%d",
+                        shm->dsp_cpu_pct.load(std::memory_order_relaxed),
+                        shm->emu_cpu_pct.load(std::memory_order_relaxed));
+    }
+    if (strcmp(key, "offline_midi_stats") == 0) {
+        return snprintf(buf, buf_len, "%u %u", shm->offlineMidiLate.load(std::memory_order_relaxed),
+                        shm->offlineMidiDropped.load(std::memory_order_relaxed));
+    }
+
     if (strcmp(key, "debug_info") == 0) {
         int avail = shm_ring_available(shm);
         int blocks = shm->emu_blocks > 0 ? shm->emu_blocks : 1;
         return snprintf(buf, buf_len,
-            "buf=%d min=%d ur=%d blk=%d proc_avg=%lld proc_max=%d peak=%.2f emu=%d",
-            avail, shm->prof_ring_min, shm->underrun_count, shm->emu_blocks,
+            "buf=%d min=%d ur=%d blk=%d proc_avg=%lld proc_max=%d peak=%.2f emu=%d reserve=%d",
+            avail, shm->prof_ring_min == AUDIO_RING_SIZE ? 0 : shm->prof_ring_min,
+            shm->underrun_count.load(std::memory_order_relaxed), shm->emu_blocks,
             (long long)(shm->prof_process_us_total / blocks),
             shm->prof_process_max_us,
             (double)shm->prof_peak_level,
-            (int)inst->emu_thread_joinable);
+            (int)inst->emu_thread_joinable, liveReserve);
     }
     if (strcmp(key, "prof_reset") == 0) {
         shm->prof_process_us_total = 0;
@@ -3232,6 +3654,11 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
             return snprintf(buf, buf_len, "%d", get_param_value(shm, &g_params[i]));
 
     if (strcmp(key, "state") == 0) {
+        if (buf_len <= 0) return 0;
+        const std::lock_guard<std::mutex> lock(inst->state_mutex);
+        if (!inst->pending_state.empty())
+            return snprintf(buf, buf_len, "%s", inst->pending_state.c_str());
+
         /* A preset change updates cc_values asynchronously on the emulator
          * child once the emulated firmware has loaded the new single. Briefly
          * block here so a remote-UI state re-read right after a preset switch
@@ -3256,8 +3683,9 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
          * real load/restore/restart, so a good slot is still protected when no edit is pending. */
         /* ...except when a ROM other than the first is chosen or running: MPC saves only this state, so returning nothing
          * here dropped the ROM choice of a plugin whose patch was never touched (it came back as the first ROM). */
+        const bool single_pending = shm->pending_single_req_gen != shm->pending_single_done_gen;
         const bool rom_set = shm->rom_index > 0 || shm->rom_active > 0;
-        if (!shm->current_single_valid && !inst->params_user_dirty && !rom_set) {
+        if (!single_pending && !shm->current_single_valid && !inst->params_user_dirty && !rom_set) {
             if (buf_len > 0) buf[0] = '\0';
             return 0;
         }
@@ -3269,6 +3697,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         int off = 0;
         off += snprintf(buf+off, buf_len-off, "{\"state_version\":%d,\"bank\":%d,\"preset\":%d,\"octave_transpose\":%d",
             VIRUS_STATE_VERSION, shm->current_bank, shm->current_preset, shm->octave_transpose);
+        if (off >= buf_len) return off;
         /* Persist the user's requested override (dsp_clock_percent), not the
          * lagging dsp_clock_applied -- otherwise an autosave taken right after a
          * change captures the stale applied value and the subsequent state restore
@@ -3278,6 +3707,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
             shm->dsp_clock_percent > 0 ? shm->dsp_clock_percent : (shm->dsp_clock_applied > 0 ? shm->dsp_clock_applied : 40),
             shm->gain_percent > 0 ? shm->gain_percent : 70, shm->rom_index,
             shm->rom_model_name[0] ? (const char*)shm->rom_model_name : "?");
+        if (off >= buf_len) return off;
         /* Preset-browser metadata for the remote UI. getParam in the manager is
          * cache-only, so these have to ride the bulk state seed (which the host
          * also re-reads after every preset/bank change) to reach the browser. */
@@ -3286,7 +3716,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         off += snprintf(buf+off, buf_len-off,
             ",\"bank_index\":%d,\"bank_count\":%d,\"preset_count\":%d,\"patch_in_bank\":%d,\"bank_name\":\"%s\"",
             shm->current_bank, shm->bank_count,
-            shm->cur_bank_preset_count > 0 ? shm->cur_bank_preset_count : shm->preset_count,
+            bank_preset_count(shm, shm->current_bank),
             shm->current_preset + 1, bank_name_esc);
         /* Embed the full 512-byte single as hex (1024 chars) BEFORE the ~185 params.
          * Ordering matters: the host stores the slot state through a fixed buffer that
@@ -3294,11 +3724,12 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
          * truncated away. Recall only needs the single (self-contained Tier-2 path); the
          * per-param block is just a remote-UI seed and tolerates truncation. Writing the
          * single first guarantees a faithful patch recall even when the tail is cut. */
-        if (shm->current_single_valid && off + 1024 + 16 < buf_len) {
+        if ((single_pending || shm->current_single_valid) && off + 1024 + 16 < buf_len) {
             off += snprintf(buf+off, buf_len-off, ",\"single\":\"");
+            const auto *single = single_pending ? shm->pending_single : shm->current_single;
             for (int i = 0; i < 512 && off + 2 < buf_len; i++) {
                 static const char hexd[] = "0123456789abcdef";
-                uint8_t b = shm->current_single[i];
+                uint8_t b = single[i];
                 buf[off++] = hexd[b >> 4];
                 buf[off++] = hexd[b & 0xF];
             }
@@ -3335,7 +3766,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         if (shm->rom_count == 0)
             off += snprintf(buf+off, buf_len-off, "\"(loading)\"");
         off += snprintf(buf+off, buf_len-off, "]},"
-            "{\"key\":\"dsp_clock\",\"short_name\":\"DSP %\",\"name\":\"DSP Clock %%\",\"type\":\"int\",\"min\":10,\"max\":100,\"step\":5},"
+            "{\"key\":\"dsp_clock\",\"short_name\":\"DSP %%\",\"name\":\"DSP Clock %%\",\"type\":\"int\",\"min\":10,\"max\":100,\"step\":5},"
             "{\"key\":\"gain\",\"name\":\"Gain %%\",\"type\":\"int\",\"min\":1,\"max\":100}");
         int dlevel = model_name_to_level((const char*)shm->rom_model_name);
         for (int i = 0; i < NUM_PARAMS && off < buf_len - 200; i++) {
@@ -3378,21 +3809,120 @@ static int v2_get_error(void *instance, char *buf, int buf_len) {
  * never trips it, short enough to recover audio promptly. */
 #define WD_STALL_RESPAWN 400
 
-static void v2_render_block(void *instance, int16_t *out, int frames) {
+static void wait_for_offline_audio(virus_shm_t *shm, int frames) {
+    constexpr int64_t timeout_us = 100000;
+    const int64_t deadline_us = now_us() + timeout_us;
+    const timespec deadline{static_cast<time_t>(deadline_us / 1000000),
+                            static_cast<long>(deadline_us % 1000000 * 1000)};
+    for (;;) {
+        // Arm before rechecking the ring so a write racing the wait cannot lose the wakeup.
+        shm->offline_waiting.exchange(1, std::memory_order_acq_rel);
+        if (shm_ring_available(shm) >= frames || shm->child_shutdown || shm->emu_exited)
+            break;
+        const long result = syscall(SYS_futex, &shm->offline_waiting, FUTEX_WAIT_BITSET_PRIVATE,
+                                    1, &deadline, nullptr, FUTEX_BITSET_MATCH_ANY);
+        if (result < 0 && errno != EAGAIN && errno != EINTR)
+            break;
+    }
+    shm->offline_waiting.store(0, std::memory_order_release);
+}
+
+static void update_clock_generation(virus_instance_t* inst) {
+    const auto generation = inst->shm->clockGeneration.load(std::memory_order_relaxed);
+    if (generation != inst->clockGeneration) {
+        inst->clockGeneration = generation;
+        inst->clockFramesRead = 0;
+        inst->offlineActive = false;
+        inst->offlineNotes = false;
+    }
+}
+
+void osirus_begin_offline_block(void* instance, double engineOffset, bool musical) {
+    auto* inst = static_cast<virus_instance_t*>(instance);
+    if (!inst || !inst->shm || !inst->shm->child_ready) return;
+    update_clock_generation(inst);
+    if (!inst->offlineActive) {
+        inst->offlineActive = true;
+        inst->offlineMidiLead = 0;
+        // Allow audio already prefetched by the live producer and the native
+        // blocks in flight to drain during preroll. A render without preroll
+        // needs additional lead, which stays fixed for that whole take.
+        inst->offlineSafeFrame = inst->clockFramesRead + liveReserve + 4 * EMU_CHUNK;
+        inst->shm->offlineUntil.store(inst->clockFramesRead, std::memory_order_release);
+        inst->shm->transportGeneration.fetch_add(1, std::memory_order_release);
+    }
+    // Keep this origin even after rendering the slices before a MIDI event.
+    inst->offlineBlockFrame = inst->clockFramesRead + engineOffset;
+    if (musical && inst->offlineMidiLead == 0)
+        inst->offlineMidiLead = std::max<double>(offlineRenderChunk, inst->offlineSafeFrame - inst->offlineBlockFrame);
+}
+
+void osirus_end_offline(void* instance) {
+    auto* inst = static_cast<virus_instance_t*>(instance);
+    if (!inst || !inst->offlineActive) return;
+    inst->offlineActive = false;
+    auto* shm = inst->shm;
+    shm->offlineMidi.stop();
+    shm->transportGeneration.fetch_add(1, std::memory_order_release);
+    const uint8_t stop[] = {synthLib::M_STOP};
+    midi_fifo_push(shm, stop, sizeof stop);
+    if (inst->offlineNotes) {
+        const uint8_t sustainOff[] = {0xB0, 64, 0}, notesOff[] = {0xB0, 123, 0};
+        midi_fifo_push(shm, sustainOff, sizeof sustainOff);
+        midi_fifo_push(shm, notesOff, sizeof notesOff);
+        std::fill(std::begin(inst->held_note), std::end(inst->held_note), -1);
+        memset(inst->note_pressure, 0, sizeof inst->note_pressure);
+        inst->offlineNotes = false;
+    }
+    shm->offlineUntil.store(-1, std::memory_order_release);
+    shm->wakeOutput();
+}
+
+static double native_frame(const virus_instance_t* inst, double engineFrame, double lead) {
+    return inst->shm->firstResampledDspFrame.load(std::memory_order_relaxed) +
+        (engineFrame + lead - liveReserve) * RESAMPLE_RATIO;
+}
+
+void osirus_offline_midi(void* instance, const uint8_t* midi, int size, double blockOffset) {
+    auto* inst = static_cast<virus_instance_t*>(instance);
+    if (inst && inst->offlineActive && inst->offlineMidiLead != 0) {
+        const double frame = native_frame(inst, inst->offlineBlockFrame + blockOffset, inst->offlineMidiLead);
+        on_midi(inst, midi, size, std::llround(frame));
+    }
+}
+
+void osirus_song_pos(void* instance, double ppq, double bpm, int playing, int frames,
+                     double hostSampleRate, double engineOffset) {
+    auto* inst = static_cast<virus_instance_t*>(instance);
+    if (!inst || !inst->shm || frames <= 0 || !inst->shm->child_ready || inst->shm->child_shutdown) return;
+    update_clock_generation(inst);
+
+    // Allow for the prefetched output and the native DSP chunk already in flight.
+    constexpr int clockLookahead = liveReserve + 3 * EMU_CHUNK;
+    const double lead = inst->offlineActive && inst->offlineMidiLead != 0 ? inst->offlineMidiLead : clockLookahead;
+    const double frame = native_frame(inst, inst->clockFramesRead + engineOffset, lead);
+    inst->shm->midiClock.schedule(inst->shm->transportGeneration.load(std::memory_order_relaxed), frame,
+                                  frames * DEVICE_RATE / hostSampleRate,
+                                  DEVICE_RATE, ppq, bpm, playing != 0);
+}
+
+static void render_block(void *instance, int16_t *out, int frames, bool offline) {
     virus_instance_t *inst = (virus_instance_t*)instance;
     if (!inst || !inst->shm || !inst->shm->loading_complete || !inst->shm->child_ready) {
         memset(out, 0, frames * 2 * sizeof(int16_t));
         return;
     }
 
-    /* Apply pending state that arrived before child was ready */
-    if (inst->pending_state_valid && inst->pending_state) {
-        inst->pending_state_valid = 0;
-        char *state = inst->pending_state;
-        inst->pending_state = nullptr;
-        vlog("[parent] applying pending state after boot");
-        v2_set_param(instance, "state", state);
-        free(state);
+    update_clock_generation(inst);
+    /* Replay after the boot worker finishes, without waiting on host state calls. */
+    if (!inst->boot_thread_running) {
+        const std::unique_lock<std::mutex> lock(inst->state_mutex, std::try_to_lock);
+        if (lock.owns_lock() && !inst->pending_state.empty()) {
+            std::string state;
+            state.swap(inst->pending_state);
+            vlog("[parent] applying pending state after boot");
+            restore_state(inst, state.c_str());
+        }
     }
 
     virus_shm_t *shm = inst->shm;
@@ -3408,18 +3938,32 @@ static void v2_render_block(void *instance, int16_t *out, int frames) {
         }
     }
 
-    int avail = shm_ring_available(shm);
-    if (shm->prof_ring_min == 0 || avail < shm->prof_ring_min)
-        shm->prof_ring_min = avail;
-    int to_read = (avail < frames) ? avail : frames;
-    __sync_synchronize();   /* acquire: pair with the child's release before ring_write */
-    int rd = shm->ring_read;
-    for (int i = 0; i < to_read; i++) {
-        out[i*2+0] = shm->audio_ring[rd*2+0];
-        out[i*2+1] = shm->audio_ring[rd*2+1];
-        rd = (rd + 1) % AUDIO_RING_SIZE;
+    if (offline && shm_ring_available(shm) < frames) {
+        if (inst->offlineActive) {
+            shm->offlineUntil.store(inst->clockFramesRead + frames, std::memory_order_release);
+            shm->wakeOutput();
+        }
+        wait_for_offline_audio(shm, frames);
     }
-    shm->ring_read = rd;
+
+    const int rd = shm->ring_read.load(std::memory_order_relaxed);
+    const int wr = shm->ring_write.load(std::memory_order_acquire);
+    const int avail = (wr - rd + AUDIO_RING_SIZE) % AUDIO_RING_SIZE;
+    if (shm->perfTrace)
+        shm->perfTrace->audio({now_us(), osirus::PerformanceTrace::Render, frames, avail, offline});
+    if (avail < shm->prof_ring_min)
+        shm->prof_ring_min = avail;
+    const int to_read = std::min(avail, frames);
+    if (to_read > 0) {
+        const int first = std::min(to_read, AUDIO_RING_SIZE - rd);
+        memcpy(out, shm->audio_ring + 2 * rd, first * 2 * sizeof(int16_t));
+        if (first != to_read)
+            memcpy(out + first * 2, shm->audio_ring, (to_read - first) * 2 * sizeof(int16_t));
+        inst->clockFramesRead += to_read;
+        shm->ring_read.store((rd + to_read) % AUDIO_RING_SIZE, std::memory_order_release);
+        if (!inst->offlineActive && avail - to_read < liveReserve)
+            shm->wakeOutput();
+    }
 
     if (to_read < frames) {
         shm->underrun_count++;
@@ -3449,6 +3993,36 @@ static void v2_render_block(void *instance, int16_t *out, int frames) {
         inst->wd_alive_last = shm->child_alive;
         inst->wd_stall = 0;
     }
+}
+
+static void v2_render_block(void *instance, int16_t *out, int frames) {
+    render_block(instance, out, frames, false);
+}
+
+bool osirus_performance_trace_enabled(void* instance) {
+    return static_cast<bool>(static_cast<virus_instance_t*>(instance)->shm->perfTrace);
+}
+
+void osirus_trace_callback(void* instance, int frames, int midiEvents, bool offline, double engineStep) {
+    const auto& trace = static_cast<virus_instance_t*>(instance)->shm->perfTrace;
+    if (trace)
+        trace->audio({now_us(), osirus::PerformanceTrace::Callback, frames, midiEvents, offline,
+                      static_cast<int>(std::lround(44100.0 / engineStep))});
+}
+
+void osirus_flush_performance_trace(void* instance) {
+    const auto& trace = static_cast<virus_instance_t*>(instance)->shm->perfTrace;
+    if (trace) trace->flush();
+}
+
+void osirus_render_offline(void *instance, int16_t *out, int frames) {
+    // Keep offline waits bounded to a request that fits comfortably in the ring.
+    while (frames > offlineRenderChunk) {
+        render_block(instance, out, offlineRenderChunk, true);
+        out += offlineRenderChunk * 2;
+        frames -= offlineRenderChunk;
+    }
+    render_block(instance, out, frames, true);
 }
 
 /* =====================================================================

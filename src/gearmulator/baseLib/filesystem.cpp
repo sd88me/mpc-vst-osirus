@@ -2,6 +2,8 @@
 
 #include <array>
 #include <iostream>
+#include <cstdio>
+#include <memory>
 
 #ifndef _WIN32
 // filesystem is only available on macOS Catalina 10.15+
@@ -42,6 +44,27 @@
 
 namespace baseLib::filesystem
 {
+	bool readFileRegion(std::vector<uint8_t>& _data, const std::string& _path,
+	                    const size_t _offset, const size_t _size)
+	{
+		const std::unique_ptr<FILE, decltype(&std::fclose)> file(
+			baseLib::filesystem::openFile(_path, "rb"), &std::fclose);
+		_data.clear();
+		if(!file)
+			return false;
+#ifdef _WIN32
+		if(_fseeki64(file.get(), static_cast<int64_t>(_offset), SEEK_SET) != 0)
+#else
+		if(fseeko(file.get(), static_cast<off_t>(_offset), SEEK_SET) != 0)
+#endif
+			return false;
+		_data.resize(_size);
+		if(std::fread(_data.data(), 1, _size, file.get()) == _size)
+			return true;
+		_data.clear();
+		return false;
+	}
+
 #ifdef _WIN32
 	constexpr char g_nativePathSeparator = '\\';
 #else
@@ -74,7 +97,17 @@ namespace baseLib::filesystem
 		}
         return mkdir(_dir.c_str(), dirAttribs) == 0;
 #else
-        return std::filesystem::create_directories(_dir);
+		// _dir is UTF-8, which the std::string overload would decode with the ANSI code page. Never throws: this
+		// runs in click handlers, where an exception goes straight into the message loop of the host and kills it
+		try
+		{
+			std::error_code ec;
+			return std::filesystem::create_directories(std::filesystem::u8path(_dir), ec);
+		}
+		catch (const std::exception&)	// u8path, on a string that is not UTF-8
+		{
+			return false;
+		}
 #endif
     }
 
@@ -173,6 +206,11 @@ namespace baseLib::filesystem
                 continue;
             }
 
+            // a size range asks for files. getFileSize() reports 0 for a folder, which would pass a range that starts
+            // at 0, and callers read what this returns: readFile() on a folder on ext4 asks for 2^63-1 bytes
+            if (isDirectory(file))
+                continue;
+
             const auto size = getFileSize(file);
 
             if (_minSize && size < _minSize)
@@ -181,6 +219,96 @@ namespace baseLib::filesystem
 	            continue;
 
             _files.push_back(file);
+        }
+        return !_files.empty();
+    }
+
+	namespace
+    {
+        // One stat answers both questions the sweep needs, which matters: a
+        // recursive search root can hold thousands of files, and opening each
+        // one just to measure it is what made a scan expensive.
+        //
+        // This is also what isDirectory() and getFileSize() are built from, so the two things
+        // that are easy to get wrong here are only written once: the return value of stat() has
+        // to be checked before statbuf is read, and on the other branch the path has to go
+        // through u8path with an error_code - the std::string overload decodes with the native
+        // narrow encoding, which on Windows is the ANSI code page, and the throwing overload
+        // would turn a missing file into an exception.
+        bool statEntry(const std::string& _path, bool& _isDirectory, size_t& _size)
+        {
+#ifdef USE_DIRENT
+            struct stat statbuf;
+            if (stat(_path.c_str(), &statbuf) != 0)
+                return false;
+            _isDirectory = S_ISDIR(statbuf.st_mode);
+            _size = _isDirectory ? 0 : static_cast<size_t>(statbuf.st_size);
+            return true;
+#else
+            // getDirectoryEntries hands back u8string()s, so the path has to be
+            // read back as UTF-8. std::filesystem::path's std::string constructor
+            // decodes with the native narrow encoding instead, which on Windows
+            // is the ANSI code page - anything outside ASCII would resolve to the
+            // wrong file, or to none.
+            const auto u8Path = std::filesystem::u8path(_path);
+            std::error_code ec;
+            _isDirectory = std::filesystem::is_directory(u8Path, ec);
+            if (ec)
+                return false;
+            if (_isDirectory)
+            {
+                _size = 0;
+                return true;
+            }
+            _size = static_cast<size_t>(std::filesystem::file_size(u8Path, ec));
+            return !ec;
+#endif
+        }
+    }
+
+	bool findFilesRecursive(std::vector<FoundFile>& _files, const std::string& _rootPath, const std::string& _extension, const size_t _minSize, const size_t _maxSize, const uint32_t _maxDepth, const size_t _maxEntries)
+    {
+        std::vector<std::string> folders{_rootPath};
+        size_t visited = 0;
+
+        for (uint32_t depth = 0; depth <= _maxDepth && !folders.empty(); ++depth)
+        {
+            std::vector<std::string> next;
+
+            for (const auto& folder : folders)
+            {
+                std::vector<std::string> entries;
+                getDirectoryEntries(entries, folder);
+
+                for (const auto& entry : entries)
+                {
+                    if (++visited > _maxEntries)
+                        return !_files.empty();
+
+                    bool isDir = false;
+                    size_t size = 0;
+                    if (!statEntry(entry, isDir, size))
+                        continue;
+
+                    if (isDir)
+                    {
+                        next.push_back(entry);
+                        continue;
+                    }
+
+                    if (!hasExtension(entry, _extension))
+                        continue;
+
+                    if (_minSize && size < _minSize)
+                        continue;
+                    if (_maxSize && size > _maxSize)
+                        continue;
+
+                    _files.push_back({entry, size});
+                }
+            }
+
+            folders = std::move(next);
         }
         return !_files.empty();
     }
@@ -236,27 +364,37 @@ namespace baseLib::filesystem
 
     size_t getFileSize(const std::string& _file)
     {
-        FILE* hFile = openFile(_file, "rb");
-        if (!hFile)
+        bool isDir = false;
+        size_t size = 0;
+
+        if (!statEntry(_file, isDir, size) || isDir)
             return 0;
 
-        fseek(hFile, 0, SEEK_END);
-        const auto size = static_cast<size_t>(ftell(hFile));
-        fclose(hFile);
         return size;
+    }
+
+    uint64_t getFileModificationTime(const std::string& _file)
+    {
+#ifdef USE_DIRENT
+        struct stat statbuf;
+        if (stat(_file.c_str(), &statbuf) != 0)
+            return 0;
+        return static_cast<uint64_t>(statbuf.st_mtime);
+#else
+        std::error_code ec;
+        const auto t = std::filesystem::last_write_time(std::filesystem::u8path(_file), ec);
+        if (ec)
+            return 0;
+        return static_cast<uint64_t>(t.time_since_epoch().count());
+#endif
     }
 
     bool isDirectory(const std::string& _path)
     {
-#ifdef USE_DIRENT
-		struct stat statbuf;
-		stat(_path.c_str(), &statbuf);
-		if (S_ISDIR(statbuf.st_mode))
-            return true;
-        return false;
-#else
-        return std::filesystem::is_directory(_path);
-#endif
+        bool isDir = false;
+        size_t size = 0;
+
+        return statEntry(_path, isDir, size) && isDir;
     }
     bool hasExtension(const std::string& _filename, const std::string& _extension)
     {
@@ -418,4 +556,20 @@ namespace baseLib::filesystem
 		return name;
 	}
 #endif
+
+	bool exists(const std::string& _filename)
+	{
+		auto* hFile = openFile(_filename, "r");
+		if (hFile)
+		{
+			fclose(hFile);
+			return true;
+		}
+		return false;
+	}
+
+	bool remove(const std::string& _filename)
+	{
+		return 0 == ::remove(_filename.c_str());
+	}
 }
