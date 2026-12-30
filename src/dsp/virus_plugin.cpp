@@ -2973,10 +2973,10 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             if (atoi(val) != 0) fav_delete(inst);
             return;
         }
-        if (const bool padFavourite = strcmp(key, "pad_favourite") == 0; padFavourite || strcmp(key, "favourite") == 0) {
+        if (strcmp(key, "favourite") == 0) {
             const std::lock_guard<std::mutex> lock(inst->fav_mutex);
             const int slot = atoi(val);
-            if (slot >= 0 && slot < FAV_SLOTS && !fav_pick(inst, slot) && !padFavourite) {
+            if (slot >= 0 && slot < FAV_SLOTS && !fav_pick(inst, slot)) {
                 inst->fav_current = slot;
                 inst->fav_stamp = shm->preset_req_gen;
             }

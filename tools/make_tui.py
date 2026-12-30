@@ -561,15 +561,6 @@ def layout_tab(name, fn, spec):
         cy -= 86
         button(kids, key, "%d %d %d %d" % (cx - w // 2, cy - h // 2, w, h), save(key_image(w, h, cap, True), "key_%s_%dx%d_on.png" % (key, w, h)),
                save(key_image(w, h, cap, False), "key_%s_%dx%d_off.png" % (key, w, h)))
-    if name == "BANKS":
-        d.text((680, 74), "PAD FAVOURITES", font=F(19), fill=INK, anchor="mt")
-        labels = ("OFF", "1-16", "17-32", "33-48", "49-64")
-        for i, caption in enumerate(labels):
-            x, w, h = 504 + i * 72, 67, 29
-            tag = f"pad_fav_bank_{i}"
-            on = save(key_image(w, h, caption, True, size=17), tag + "_on.png")
-            off = save(key_image(w, h, caption, False, size=17), tag + "_off.png")
-            button(kids, "pad_fav_bank", f"{x} 95 {w} {h}", on, off, i, len(labels), tag)
     layouts = sub_tabs(name, spec, pos)
     qlink_frames = {rect for layout in layouts for _, rect in layout}
     panels = [pick_panel(key, PARAMS[key]["options"], cx, cy, ind, qlink_frames if key in QLINK_CLEAR_POPUPS else ())

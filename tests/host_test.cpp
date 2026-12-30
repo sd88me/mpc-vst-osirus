@@ -432,7 +432,7 @@ int main(int argc, char** argv)
     a->dispatcher(a, effGetEffectName, 0, 0, name, 0);
     CHECK(a->uniqueID == (VstInt32)0x4f737253, "uid OsrS (%08x)", (unsigned)a->uniqueID);
     CHECK(!std::strcmp(name, OSIRUS_EXPECT_NAME), "name \"%s\"", name);
-    CHECK(a->numParams == kNumParams && kNumParams == 353 && idx("reload_patch") == 351, "353 parameters: reload_patch, then Pad Favourites appended (%d)", a->numParams);
+    CHECK(a->numParams == kNumParams && kNumParams == 352 && idx("reload_patch") == 351, "352 parameters: reload_patch last (%d)", a->numParams);
     CHECK(a->numPrograms == 64, "64 programs = the favourite slots (%d)", a->numPrograms);
     {
         int bad = 0, i = 0;
